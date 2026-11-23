@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
 import type { HubConnection } from '@microsoft/signalr';
 import { createGameConnection } from '../api/signalr';
+import { API_BASE } from '../api/base';
+import { getToken } from '../api/auth';
+import { connectionLost, isOnline, onRecovered, recover, startConnectionGuard } from '../net/connectionGuard';
 import { isRetailLaunch } from '../api/auth';
 import { getLimits } from '../api/rest';
 import { multiplierToMs, msToMultiplier } from './multiplier';
@@ -409,24 +412,70 @@ export function useGameState(): { state: GameState; actions: GameActions } {
     // "offline" over the one that replaced it.
     let disposed = false;
 
-    conn.onreconnecting(() => dispatch({ type: 'conn', status: 'reconnecting' }));
-    conn.onreconnected(() => dispatch({ type: 'conn', status: 'online' }));
+    // Connection-loss safety (net/connectionGuard): while the hub is down a "Connecting to server…" panel blocks
+    // play; when it is back the server refunds the bets the drop left open (the hub also refunds them itself the
+    // moment it loses the connection) and the game re-reads its state: Resync re-sends ConnectedAs + RoundState.
+    let retry: number | undefined;
+    const guardReady = startConnectionGuard({
+      apiBase: API_BASE,
+      getToken,
+      isHubConnected: () => conn.state === 'Connected',
+    });
+    const unsubscribe = onRecovered(() =>
+      Promise.all([conn.invoke('Resync'), conn.invoke('GetMyBets')]).then(() => undefined, () => undefined),
+    );
+    const loadAfterConnect = () => {
+      dispatch({ type: 'conn', status: 'online' });
+      return Promise.all([conn.invoke('GetHistory'), conn.invoke('GetMyBets')]);
+    };
+    const restart = () => {
+      if (disposed) return;
+      conn
+        .start()
+        .then(async () => {
+          if (disposed) return;
+          await recover();
+          await loadAfterConnect();
+        })
+        .catch(() => {
+          if (!disposed) retry = window.setTimeout(restart, 2000);
+        });
+    };
+
+    conn.onreconnecting(() => {
+      if (disposed) return;
+      connectionLost();
+      dispatch({ type: 'conn', status: 'reconnecting' });
+    });
+    conn.onreconnected(() => {
+      if (disposed) return;
+      dispatch({ type: 'conn', status: 'online' });
+      void recover();
+    });
     conn.onclose(() => {
-      if (!disposed) dispatch({ type: 'conn', status: 'offline' });
+      if (disposed) return;
+      connectionLost();
+      dispatch({ type: 'conn', status: 'offline' });
+      retry = window.setTimeout(restart, 2000);
     });
 
-    conn
-      .start()
-      .then(() => {
-        if (disposed) return;
-        dispatch({ type: 'conn', status: 'online' });
-        return Promise.all([conn.invoke('GetHistory'), conn.invoke('GetMyBets')]);
-      })
-      .catch((err: unknown) => {
-        if (disposed) return;
-        dispatch({ type: 'conn', status: 'offline' });
-        dispatch({ type: 'toast', kind: 'error', text: `Connection failed: ${String(err)}` });
-      });
+    // A bet a previous session left open is refunded before the first RoundState shows it.
+    void guardReady.then(() => {
+      if (disposed) return;
+      conn
+        .start()
+        .then(() => {
+          if (disposed) return;
+          return loadAfterConnect();
+        })
+        .catch((err: unknown) => {
+          if (disposed) return;
+          dispatch({ type: 'conn', status: 'offline' });
+          dispatch({ type: 'toast', kind: 'error', text: `Connection failed: ${String(err)}` });
+          connectionLost();
+          retry = window.setTimeout(restart, 2000);
+        });
+    });
 
     getLimits()
       .then((dto: LimitsDto) => dispatch({ type: 'limits', dto }))
@@ -436,11 +485,15 @@ export function useGameState(): { state: GameState; actions: GameActions } {
 
     return () => {
       disposed = true;
+      window.clearTimeout(retry);
+      unsubscribe();
       conn.stop().catch(() => undefined);
     };
   }, []);
 
   const invoke = useCallback((method: string, ...args: unknown[]) => {
+    // The "Connecting to server…" panel is up: nothing is bet, cashed out or claimed (fish, mines) until it is back.
+    if (!isOnline()) return;
     const conn = connRef.current;
     if (!conn || conn.state !== 'Connected') {
       dispatch({ type: 'toast', kind: 'error', text: 'Not connected to game server' });
