@@ -657,20 +657,27 @@ input[type='number'] { -moz-appearance: textfield; appearance: textfield; }
   .conn-user { display: none; }
   .history-chip { font-size: 11px; padding: 3px 8px; }
 
-  .center-stack { top: calc(max(8px, env(safe-area-inset-top)) + 50px); gap: 8px; }
-  .hero-value { font-size: clamp(40px, 14vw, 64px); }
+  /* Where the multiplier sits — shared with the menu card so it opens just below it. */
+  :root { --hero-top: calc(max(8px, env(safe-area-inset-top)) + 50px); --hero-size: clamp(40px, 14vw, 64px); }
+  .center-stack { top: var(--hero-top); gap: 8px; }
+  .hero-value { font-size: var(--hero-size); }
   .hero.waiting .hero-value { font-size: clamp(30px, 10vw, 44px); }
   .growth-bar { width: min(78vw, 320px); }
   .growth-labels { font-size: 11px; }
   .steer-hint { font-size: 12px; bottom: 40%; }
 
-  /* Menu becomes a bottom sheet over a dimmed backdrop. */
+  /* Menu becomes a card over a dimmed backdrop: it starts just below the
+     multiplier and stops short of the bottom edge, so its last links aren't
+     jammed against the host site's bottom nav bar. */
   .sheet-backdrop { display: block; position: fixed; inset: 0; z-index: 19; background: rgba(0, 0, 0, 0.5); }
   .legend-panel {
-    top: auto; bottom: 0; left: 0; right: 0;
-    width: 100%; max-width: none; max-height: 70dvh;
-    border-radius: 20px 20px 0 0;
-    padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+    --menu-top: calc(var(--hero-top) + var(--hero-size) + 24px);
+    --menu-gap: calc(32px + env(safe-area-inset-bottom));
+    top: var(--menu-top); bottom: auto; left: 8px; right: 8px;
+    width: auto; max-width: none;
+    max-height: calc(100dvh - var(--menu-top) - var(--menu-gap));
+    border-radius: 20px;
+    padding: 16px;
     z-index: 20;
   }
   .toasts { top: calc(max(8px, env(safe-area-inset-top)) + 190px); }
@@ -696,8 +703,9 @@ input[type='number'] { -moz-appearance: textfield; appearance: textfield; }
 
 /* ── Short screens (landscape phones, small laptops) ─────────────── */
 @media (max-height: 560px) {
-  .center-stack { top: 54px; gap: 4px; }
-  .hero-value { font-size: clamp(32px, 9vh, 52px); }
+  :root { --hero-top: 54px; --hero-size: clamp(32px, 9vh, 52px); }
+  .center-stack { top: var(--hero-top); gap: 4px; }
+  .hero-value { font-size: var(--hero-size); }
   .hero.waiting .hero-value { font-size: clamp(26px, 7vh, 40px); }
   .hero-label { font-size: 10px; letter-spacing: 2px; }
   .growth-bar, .live-bets, .steer-hint { display: none; }
@@ -708,6 +716,10 @@ input[type='number'] { -moz-appearance: textfield; appearance: textfield; }
   /* Amount box and +/- stay; the quick-pick chips go to save height. */
   .chip-row.quick { display: none; }
   .toasts { top: 140px; }
+}
+/* Short phone (e.g. a small iframe): keep the menu card between multiplier and bottom gap. */
+@media (max-width: 640px) and (max-height: 560px) {
+  .legend-panel { max-height: calc(100dvh - var(--menu-top) - var(--menu-gap)); }
 }
 
 /* ── Keyframes ──────────────────────────────────────────────────── */

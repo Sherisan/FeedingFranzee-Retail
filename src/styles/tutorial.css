@@ -1,0 +1,212 @@
+/* ── Launch tutorial (components/tutorial) ──────────────────────────
+      Card + practice scenes. Colours come from the game's :root tokens. */
+.tut {
+  position: fixed; inset: 0; z-index: 90;
+  display: flex; align-items: center; justify-content: center;
+  padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px);
+  animation: tutfade 0.35s ease-out;
+  font-family: var(--font-ui);
+}
+.tut-card {
+  width: min(560px, 100%); max-height: 100%;
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border); border-radius: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  animation: tutrise 0.4s cubic-bezier(0.2, 0.8, 0.3, 1);
+}
+.tut-head { display: flex; align-items: center; gap: 10px; padding: 12px 12px 10px 18px; }
+.tut-kicker { font: 800 11px var(--font-ui); letter-spacing: 2px; text-transform: uppercase; color: var(--cyan); }
+.tut-count { font: 700 11px var(--font-mono); color: var(--label); }
+.tut-skip {
+  margin-left: auto; padding: 6px 14px; border-radius: 999px;
+  font: 700 12px var(--font-ui); color: var(--text-soft);
+  background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.tut-skip:hover { color: #fff; border-color: var(--cyan); }
+
+.tut-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 16px 6px; }
+.tut-stage {
+  position: relative; height: clamp(170px, 34vh, 260px);
+  border-radius: 14px; overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.35);
+  animation: tutstage 0.35s ease-out;
+  user-select: none; -webkit-user-select: none;
+}
+.tut-practice {
+  position: absolute; right: 8px; top: 8px; z-index: 20; pointer-events: none;
+  padding: 3px 8px; border-radius: 999px;
+  font: 800 9px var(--font-ui); letter-spacing: 1.5px; text-transform: uppercase;
+  color: var(--text-soft); background: rgba(0, 0, 0, 0.5);
+}
+.tut-task {
+  margin-top: 10px; padding: 8px 12px; border-radius: 10px;
+  font: 700 13px var(--font-ui); color: var(--gold);
+  background: rgba(255, 215, 0, 0.07); border: 1px dashed rgba(255, 215, 0, 0.45);
+}
+.tut-task.done {
+  color: var(--green); background: rgba(0, 230, 118, 0.1); border: 1px solid rgba(0, 230, 118, 0.5);
+  animation: tutdone 0.45s ease-out;
+}
+.tut-title { margin-top: 12px; font: 900 22px/1.15 var(--font-ui); color: #fff; letter-spacing: 0.2px; }
+.tut-body { margin-top: 6px; font: 500 14.5px/1.5 var(--font-ui); color: var(--text-soft); }
+.tut-body b { color: #fff; font-weight: 700; }
+.tut-body ul { display: grid; gap: 5px; padding-left: 18px; }
+
+.tut-foot { display: grid; gap: 10px; padding: 10px 16px 14px; border-top: 1px solid rgba(255, 255, 255, 0.06); }
+.tut-dots { display: flex; justify-content: center; gap: 6px; }
+.tut-dot {
+  width: 8px; height: 8px; padding: 0; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.2); transition: width 0.25s, background 0.25s;
+}
+.tut-dot.done { background: rgba(0, 230, 118, 0.65); }
+.tut-dot.on { width: 22px; background: var(--cyan); }
+.tut-foot-row { display: flex; align-items: center; gap: 10px; }
+.tut-hide {
+  display: flex; align-items: center; gap: 7px; cursor: pointer; user-select: none;
+  font: 600 12px var(--font-ui); color: var(--label);
+}
+.tut-hide input { width: 15px; height: 15px; accent-color: var(--cyan); }
+.tut-nav { margin-left: auto; display: flex; gap: 8px; }
+.tut-btn { min-width: 84px; height: 42px; padding: 0 18px; border-radius: 12px; font: 800 14px var(--font-ui); letter-spacing: 0.5px; }
+.tut-btn.ghost { color: var(--text-soft); background: rgba(255, 255, 255, 0.06); border: 1px solid var(--glass-border); }
+.tut-btn.primary {
+  color: #032312;
+  background: linear-gradient(199deg, var(--green) 25%, var(--green-deep) 75%);
+  box-shadow: 0 0 14px rgba(0, 230, 118, 0.4);
+}
+.tut-btn:focus-visible, .tut-skip:focus-visible, .tut-dot:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+/* ── Practice: bet slot ───────────────────────────────────────────── */
+.tp-bet {
+  position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 8px;
+  padding: 12px 14px;
+  background: radial-gradient(ellipse at 50% 0%, rgba(0, 245, 255, 0.12), transparent 70%);
+}
+.tp-countdown {
+  align-self: center; padding: 4px 12px; border-radius: 999px;
+  font: 800 12px var(--font-mono); color: var(--cyan);
+  background: rgba(0, 245, 255, 0.08); border: 1px solid rgba(0, 245, 255, 0.3);
+}
+.tp-countdown.go { color: var(--gold); background: rgba(255, 215, 0, 0.08); border-color: rgba(255, 215, 0, 0.4); }
+.tp-tabs { display: flex; gap: 6px; }
+.tp-tabs button {
+  flex: 1; height: 26px; border-radius: 8px;
+  font: 800 11px var(--font-ui); letter-spacing: 1px; color: var(--label);
+  background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.tp-tabs button.on { color: var(--cyan); border-color: var(--cyan); background: rgba(0, 245, 255, 0.08); }
+.tp-bet .bet-slot { background: var(--glass-bg); }
+.tp-bet .bet-slot-action { flex: 0 0 clamp(112px, 34%, 150px); }
+.tp-pulse { animation: tppulse 1.5s ease-in-out infinite; }
+
+/* ── Practice: steering arena ─────────────────────────────────────── */
+.tp-pond {
+  position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: crosshair;
+}
+.tp-mover { position: absolute; left: 0; top: 0; line-height: 0; pointer-events: none; will-change: transform; }
+.tp-food { z-index: 2; filter: drop-shadow(0 0 7px rgba(0, 245, 255, 0.55)); transition: opacity 0.2s; }
+.tp-hazard { z-index: 2; filter: drop-shadow(0 0 8px rgba(255, 93, 108, 0.7)); transition: opacity 0.2s; }
+.tp-player { z-index: 3; transition: opacity 0.25s; }
+.tp-player.gone { opacity: 0; }
+.tp-player-body { line-height: 0; }
+.tp-hand {
+  position: absolute; left: 0; top: 0; z-index: 6; pointer-events: none;
+  font-size: 26px; line-height: 1; margin-left: -10px;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.6));
+  animation: hintpulse 1.4s ease-in-out infinite;
+}
+.tp-hint {
+  position: absolute; left: 50%; bottom: 10px; z-index: 6; transform: translateX(-50%);
+  padding: 4px 12px; border-radius: 999px; white-space: nowrap; pointer-events: none;
+  font: 700 12px var(--font-ui); color: #fff; background: rgba(0, 0, 0, 0.5);
+}
+.tp-boost {
+  position: absolute; left: 8px; top: 8px; z-index: 6; pointer-events: none;
+  padding: 3px 9px; border-radius: 999px;
+  font: 800 11px var(--font-mono); color: var(--label); background: rgba(0, 0, 0, 0.5);
+}
+.tp-boost.on { color: var(--gold); }
+.tp-boost small { margin-left: 4px; font-size: 9px; opacity: 0.7; }
+.tp-banner {
+  position: absolute; left: 50%; top: 46%; z-index: 8; transform: translate(-50%, -50%);
+  max-width: 92%; padding: 8px 14px; border-radius: 12px; text-align: center;
+  font: 800 13px var(--font-ui); color: #fff;
+  animation: tutdone 0.35s ease-out;
+}
+.tp-banner.bad { background: rgba(60, 10, 18, 0.88); border: 1px solid var(--red); }
+
+/* Seabed backdrop for the fish practice scenes */
+.tp-sea { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(215deg, #0d2e4f 25%, #051221 60%, #020812 95%); }
+.tp-sea-rays { position: absolute; inset: 0 0 auto; width: 100%; height: 80%; object-fit: cover; opacity: 0.3; }
+.tp-sea-bed {
+  position: absolute; left: 0; bottom: 0; width: 100%; height: 55%; object-fit: cover;
+  filter: brightness(0.6); mask-image: linear-gradient(180deg, transparent, #000 30%);
+  -webkit-mask-image: linear-gradient(180deg, transparent, #000 30%);
+}
+
+/* ── Practice: mini round ─────────────────────────────────────────── */
+.tp-round {
+  position: absolute; inset: 0; overflow: hidden;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+}
+.tp-round-mult {
+  position: relative; z-index: 4;
+  font: 900 clamp(30px, 6.5vh, 46px)/1 var(--font-mono); color: #fff;
+  text-shadow: 0 0 18px rgba(0, 245, 255, 0.5);
+}
+.tp-round-mult[data-phase='wait'] { font: 700 16px var(--font-ui); color: var(--text-soft); text-shadow: none; }
+.tp-round-mult[data-phase='crash'] { color: var(--red); text-shadow: 0 0 18px rgba(255, 93, 108, 0.6); }
+.tp-round-sprite { position: relative; z-index: 3; margin: 4px 0 8px; line-height: 0; transform-origin: center; }
+.tp-round-fx { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+.tp-lunge {
+  position: absolute; top: 26%; right: -12%;
+  animation: lunge 0.7s cubic-bezier(0.2, 0.8, 0.3, 1) forwards;
+  filter: brightness(0.65) drop-shadow(0 0 20px rgba(255, 93, 108, 0.4));
+}
+.tp-round-foot { position: relative; z-index: 6; width: min(250px, 84%); min-height: 60px; display: flex; align-items: center; justify-content: center; }
+.tp-cash { min-height: 58px; }
+.tp-result { width: 100%; padding: 8px 12px; border-radius: 12px; text-align: center; font: 800 14px var(--font-ui); }
+.tp-result small { display: block; margin-top: 3px; font: 600 11px var(--font-ui); opacity: 0.85; }
+.tp-result.win { color: var(--green); background: rgba(0, 230, 118, 0.12); border: 1px solid rgba(0, 230, 118, 0.45); }
+.tp-result.lose { color: var(--red); background: rgba(255, 93, 108, 0.12); border: 1px solid rgba(255, 93, 108, 0.45); }
+
+/* ── Practice: growth ladder ──────────────────────────────────────── */
+.tp-ladder {
+  position: absolute; inset: 0; display: flex; align-items: flex-end; justify-content: center; gap: 6px;
+  padding: 14px 10px 0;
+  background: radial-gradient(ellipse at 50% 100%, rgba(255, 215, 0, 0.12), transparent 65%);
+}
+.tp-rung { flex: 1 1 0; min-width: 0; max-width: 96px; display: flex; flex-direction: column; align-items: center; gap: 4px; animation: tprung 0.5s ease-out both; }
+.tp-rung-art { display: flex; align-items: flex-end; justify-content: center; width: 100%; min-height: 40px; }
+.tp-rung-art > * { max-width: 100%; }
+.tp-rung-name { font: 700 11px/1.1 var(--font-ui); color: var(--text-soft); text-align: center; }
+.tp-rung-step {
+  width: 100%; display: flex; align-items: flex-start; justify-content: center; padding-top: 6px;
+  border-radius: 8px 8px 0 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.02));
+  border: 1px solid rgba(255, 255, 255, 0.1); border-bottom: none;
+}
+.tp-rung-mult { font: 900 13px var(--font-mono); }
+
+@keyframes tutfade { from { opacity: 0; } }
+@keyframes tutrise { from { opacity: 0; transform: translateY(24px) scale(0.97); } }
+@keyframes tutstage { from { opacity: 0; transform: scale(0.98); } }
+@keyframes tutdone { 0% { transform: scale(0.96); } 60% { transform: scale(1.03); } }
+@keyframes tppulse { 0%, 100% { box-shadow: 0 0 10px rgba(0, 230, 118, 0.35); } 50% { box-shadow: 0 0 26px rgba(0, 230, 118, 0.85); } }
+@keyframes tprung { from { opacity: 0; transform: translateY(14px); } }
+
+@media (max-width: 420px) {
+  .tut-scroll { padding: 0 12px 6px; }
+  .tut-foot { padding: 10px 12px 12px; }
+  .tut-title { font-size: 20px; }
+  .tut-body { font-size: 14px; }
+  .tut-btn { min-width: 72px; padding: 0 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tut, .tut-card, .tut-stage, .tut-task.done, .tp-pulse, .tp-hand, .tp-rung, .tp-lunge { animation: none; }
+}

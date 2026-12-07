@@ -11,6 +11,7 @@ import '@fontsource/geist-mono/700.css';
 import '@fontsource/geist-mono/800.css';
 import '@fontsource/geist-mono/900.css';
 import './styles/global.css';
+import './styles/tutorial.css';
 import { getEvolution } from './api/rest';
 import { applyEvolutionMultipliers } from './game/fishTiers';
 

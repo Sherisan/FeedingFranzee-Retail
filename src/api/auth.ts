@@ -1,14 +1,46 @@
 import { API_BASE } from './base';
+import { EGM_WS_URL } from '../net/egmSocket';
 
-// Retail: the cabinet launches the game as /?egmid=EGM1 — the EGM id is swapped for a session token
-//   (POST /api/retail/session) and the game plays off that EGM's credit meter.
+// Retail: the game runs on a cabinet and plays off that EGM's credit meter. The EGM id is swapped for a session token
+//   (POST /api/retail/session). The id comes from the URL (/?egmid=EGM1) or, when the cabinet opens the plain URL the
+//   way it opens the Roulette game, from the EGM's own WebSocket (session_initialized — net/egmSocket).
 // Online: WSB platform launches the game as /?token=<jwt>.
-// Dev/staging: the server exposes GET /api/dev-token which mints a random player.
+// Dev: `npm run dev` without ?token / ?egmid uses GET /api/dev-token, which mints a random demo player. A deployed
+//   build does that only with ?demo — on a cabinet a demo player would show demo credits instead of the machine's.
 const params = new URLSearchParams(window.location.search);
 
-/** The cabinet this game runs on, when launched as ?egmid=… (null for an online launch). */
-export const egmId = params.get('egmid') ?? params.get('egmId') ?? params.get('EGMID');
-export const isRetailLaunch = !!egmId;
+/** A query parameter by any of these names, ignoring case (?egmid=, ?egmId=, ?EGM_ID= …). */
+function param(...names: string[]): string | null {
+  for (const [key, value] of params) if (names.includes(key.toLowerCase()) && value.trim()) return value.trim();
+  return null;
+}
+
+const urlEgmId = param('egmid', 'egm_id', 'egm');
+const urlToken = param('token');
+const demoAsked = params.has('demo');
+
+/** The game runs on a cabinet: the EGM id is in the URL, or the EGM's WebSocket will say it. */
+export const isRetailLaunch =
+  !!urlEgmId || (!urlToken && !demoAsked && !import.meta.env.DEV && !!EGM_WS_URL);
+
+let egmId: string | null = urlEgmId;
+const egmIdWaiters: ((id: string) => void)[] = [];
+
+/** The cabinet this game runs on (null for an online launch, and on a cabinet until the EGM has said who it is). */
+export function getEgmId(): string | null {
+  return egmId;
+}
+
+/** The EGM's WebSocket named the cabinet. Used when the URL didn't name one; the first id wins. */
+export function setEgmIdFromFeed(id: string): void {
+  if (egmId || !isRetailLaunch) return;
+  egmId = id;
+  for (const resolve of egmIdWaiters.splice(0)) resolve(id);
+}
+
+function waitForEgmId(): Promise<string> {
+  return egmId ? Promise.resolve(egmId) : new Promise((resolve) => egmIdWaiters.push(resolve));
+}
 
 // Session tokens last 4 hours; a cabinet runs all day, so a retail token is renewed hourly
 // (SignalR asks for a token again on every reconnect).
@@ -21,11 +53,13 @@ let cachedAt = 0;
 async function retailToken(): Promise<string> {
   const age = Date.now() - cachedAt;
   if (cached && age < RETAIL_REFRESH_MS) return cached;
+  // A plain-URL cabinet launch has nothing to play on until the EGM's WebSocket names the machine.
+  const id = await waitForEgmId();
   try {
     const res = await fetch(`${API_BASE}/api/retail/session`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ egmId }),
+      body: JSON.stringify({ egmId: id }),
     });
     const body = (await res.json().catch(() => ({}))) as { token?: string; message?: string };
     if (!res.ok || !body.token) throw new Error(body.message ?? `EGM session failed (${res.status})`);
@@ -44,7 +78,7 @@ export async function getToken(): Promise<string> {
   if (isRetailLaunch) return retailToken();
   if (cached) return cached;
 
-  const fromUrl = params.get('token');
+  const fromUrl = urlToken;
   if (fromUrl) {
     cached = fromUrl;
     return fromUrl;

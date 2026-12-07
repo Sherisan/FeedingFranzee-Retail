@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useGameState } from './game/useGameState';
 import { useLiveClock } from './game/useLiveClock';
 import { generateSchedule, type SpawnEvent } from './game/spawnSchedule';
@@ -15,6 +15,8 @@ import { SplashScreen } from './components/SplashScreen';
 import { usePromos } from './promo/usePromos';
 import { PromoBanner, PromoButton, PromoPanel } from './promo/PromoCenter';
 import { formatMoney } from './game/money';
+import { Tutorial, tutorialAtLaunch } from './components/tutorial/Tutorial';
+import { feedingFranzeeSteps, TUTORIAL_KEY } from './components/tutorial/steps';
 
 export default function App() {
   const { state, actions } = useGameState();
@@ -35,6 +37,15 @@ export default function App() {
   // The side legend only opens by default when there's room for it beside
   // the arena; on phones it's a bottom sheet that would cover everything.
   const [legendOpen, setLegendOpen] = useState(() => window.innerWidth > 1100);
+
+  // The tutorial opens once the splash has faded, unless the player turned it off.
+  const [splashDone, setSplashDone] = useState(false);
+  const [tutorialOpen, setTutorialOpen] = useState(() => tutorialAtLaunch(TUTORIAL_KEY));
+  const tutorialSteps = useMemo(() => feedingFranzeeSteps(currency), [currency]);
+  const openTutorial = () => {
+    if (window.innerWidth <= 1100) setLegendOpen(false);
+    setTutorialOpen(true);
+  };
 
   // Deterministic swimmer schedule for the current round, derived from the
   // public fairness data — identical to the server's copy.
@@ -91,7 +102,7 @@ export default function App() {
       {legendOpen && (
         <>
           <div className="sheet-backdrop" onClick={() => setLegendOpen(false)} />
-          <GameMenu state={state} actions={actions} />
+          <GameMenu state={state} actions={actions} onTutorial={openTutorial} />
         </>
       )}
 
@@ -106,7 +117,15 @@ export default function App() {
       <LiveBets state={state} />
       <Hud state={state} live={live} actions={actions} freeBets={promos?.freeBets} />
       <Toasts toasts={state.toasts} actions={actions} />
-      <SplashScreen state={state} />
+      {splashDone && tutorialOpen && (
+        <Tutorial
+          steps={tutorialSteps}
+          storageKey={TUTORIAL_KEY}
+          finishLabel="Let’s feed!"
+          onClose={() => setTutorialOpen(false)}
+        />
+      )}
+      <SplashScreen state={state} onDone={() => setSplashDone(true)} />
     </div>
   );
 }

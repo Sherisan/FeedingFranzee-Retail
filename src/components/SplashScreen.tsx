@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { GameState } from '../game/useGameState';
 import { ClownfishFish } from './fish/ClownfishFish';
 import seabedUrl from '../assets/seabed.png';
@@ -31,7 +31,14 @@ const BUBBLES = Array.from({ length: 14 }, (_, i) => ({
  * and fonts are loaded and the game server connection has settled (online,
  * or given up) — then fades out over the live game.
  */
-export function SplashScreen({ state }: { state: Pick<GameState, 'conn' | 'roundId'> }) {
+export function SplashScreen({
+  state,
+  onDone,
+}: {
+  state: Pick<GameState, 'conn' | 'roundId'>;
+  /** Called once the splash has faded out and the game is showing. */
+  onDone?: () => void;
+}) {
   const [assetsDone, setAssetsDone] = useState(0);
   const [minElapsed, setMinElapsed] = useState(false);
   const [timedOut, setTimedOut] = useState(false);
@@ -65,6 +72,12 @@ export function SplashScreen({ state }: { state: Pick<GameState, 'conn' | 'round
     const t = setTimeout(() => setGone(true), FADE_MS);
     return () => clearTimeout(t);
   }, [ready]);
+
+  const doneRef = useRef(onDone);
+  doneRef.current = onDone;
+  useEffect(() => {
+    if (gone) doneRef.current?.();
+  }, [gone]);
 
   if (gone) return null;
 

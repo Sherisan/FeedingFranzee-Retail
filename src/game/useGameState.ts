@@ -4,7 +4,8 @@ import { createGameConnection } from '../api/signalr';
 import { API_BASE } from '../api/base';
 import { getToken } from '../api/auth';
 import { connectionLost, isOnline, onRecovered, recover, startConnectionGuard } from '../net/connectionGuard';
-import { isRetailLaunch } from '../api/auth';
+import { createMeterPairer, EGM_WS_URL, startEgmSocket, type EgmEvent, type MeterChange } from '../net/egmSocket';
+import { getEgmId, isRetailLaunch, setEgmIdFromFeed } from '../api/auth';
 import { getLimits } from '../api/rest';
 import { multiplierToMs, msToMultiplier } from './multiplier';
 import {
@@ -127,6 +128,41 @@ type Action =
 
 let toastId = 0;
 
+/**
+ * On a cabinet the meter on the EGM's websocket is the only balance shown. The API (RGS:Provider = Cabinet) books
+ * every bet and win through this game and the websocket, so its own balance figures are at best a copy, and on
+ * connect, before the cabinet has answered anything, they are 0. They are ignored here.
+ */
+const METER_FROM_CABINET = isRetailLaunch && !!EGM_WS_URL;
+const apiBalance = (state: GameState, value: number) => (METER_FROM_CABINET ? state.balance : value);
+
+/** A request from the API's Cabinet wallet: a debit or credit for this cabinet's meter. Amount in cents. */
+interface CabinetRequestDto {
+  op: 'debit' | 'credit';
+  requestId: string;
+  roundId: string;
+  amount: number;
+  /** Credits: how the bet ended. Passed to the cabinet as is. */
+  result?: unknown;
+  /** Credits: the round's provably-fair data. Passed to the cabinet as is. */
+  rng?: unknown;
+}
+
+/** The answer sent back. delivered = false: it never reached the cabinet (the API resends credits; debits fail). */
+interface CabinetReplyDto {
+  delivered: boolean;
+  accepted: boolean;
+  balance: number | null;
+  reason: string | null;
+}
+
+/** Cabinet WebSocket events that put money on or take it off the meter without the game asking. */
+const METER_CHANGES: Partial<Record<EgmEvent, MeterChange>> = {
+  bill_inserted: 'bill',
+  aft_transfer: 'aft',
+  aft_cashout: 'cashout',
+};
+
 function pushToast(toasts: Toast[], kind: Toast['kind'], text: string): Toast[] {
   return [...toasts.slice(-4), { id: ++toastId, kind, text }];
 }
@@ -148,7 +184,7 @@ function reducer(state: GameState, action: Action): GameState {
       return { ...state, conn: action.status };
 
     case 'connectedAs':
-      return { ...state, me: action.dto, balance: action.dto.balance };
+      return { ...state, me: action.dto, balance: apiBalance(state, action.dto.balance) };
 
     case 'roundState': {
       // Sent on (re)connect — resync everything from the server's snapshot.
@@ -272,7 +308,7 @@ function reducer(state: GameState, action: Action): GameState {
     case 'betPlaced':
       return {
         ...state,
-        balance: action.dto.balance,
+        balance: apiBalance(state, action.dto.balance),
         myBets: action.dto.freeBet
           ? updateMyBet(state.myBets, action.dto.slot, (bet) => ({ ...bet, free: true }))
           : state.myBets,
@@ -300,7 +336,7 @@ function reducer(state: GameState, action: Action): GameState {
     case 'cashOutResult':
       return {
         ...state,
-        balance: action.dto.balance,
+        balance: apiBalance(state, action.dto.balance),
         lastWin: action.dto.winAmount,
         myBets: updateMyBet(state.myBets, action.dto.slot, (bet) => ({
           ...bet,
@@ -399,13 +435,66 @@ export function useGameState(): { state: GameState; actions: GameActions } {
     );
     // Retail cabinets: the meter changed — a note inserted, an AFT transfer, a cash-out at the
     // machine, or a bet / win the server settled. The server's balance is always the truth.
+    // The same note can also arrive on the EGM WebSocket below; `pairMeter` keeps it from being counted or announced twice.
+    const pairMeter = createMeterPairer();
+    const meterToast = (change: MeterChange) =>
+      dispatch({ type: 'toast', kind: 'info', text: change === 'cashout' ? 'Cashed out at the machine' : 'Credits added' });
     conn.on('Balance', (dto: { balance: number; reason?: string }) => {
       dispatch({ type: 'balance', value: dto.balance });
-      if (dto.reason === 'BillInserted' || dto.reason === 'AftDeposit')
-        dispatch({ type: 'toast', kind: 'info', text: 'Credits added' });
-      else if (dto.reason === 'Cashout')
-        dispatch({ type: 'toast', kind: 'info', text: 'Cashed out at the machine' });
+      const change: MeterChange | null =
+        dto.reason === 'BillInserted' ? 'bill' : dto.reason === 'AftDeposit' ? 'aft' : dto.reason === 'Cashout' ? 'cashout' : null;
+      if (change && !pairMeter('api', change)) meterToast(change);
     });
+
+    // Retail cabinets: the cabinet's own WebSocket (net/egmSocket): session_initialized, get_balance, debit, credit,
+    // bill_inserted, aft_transfer, aft_cashout. Every message carries the whole meter, which is shown as it is.
+    // Opened without ?egmid=, the cabinet learns its EGM id here too, and the API session waits for it (api/auth).
+    const egm =
+      isRetailLaunch && EGM_WS_URL
+        ? startEgmSocket({
+            url: EGM_WS_URL,
+            getEgmId,
+            onEgmId: setEgmIdFromFeed,
+            onProblem: (text) => dispatch({ type: 'toast', kind: 'error', text }),
+            onMessage: (msg) => {
+              if (msg.balance != null) dispatch({ type: 'balance', value: msg.balance });
+              const change = METER_CHANGES[msg.event];
+              // A re-sent note, or one the API's Balance push already announced, gets no second toast.
+              if (change && !msg.repeat && !pairMeter('egm', change)) meterToast(change);
+            },
+          })
+        : null;
+
+    // The API's Cabinet wallet: every stake, win, refund and lost bet (credit 0) for this cabinet comes here and goes
+    // on to the EGM's websocket. The answer goes back to the API, which only takes the bet once the debit is accepted.
+    conn.on('Cabinet', async (req: CabinetRequestDto): Promise<CabinetReplyDto> => {
+      if (!egm) return { delivered: false, accepted: false, balance: null, reason: 'This game has no cabinet connection.' };
+      try {
+        const answer = await egm.ask(req.op, {
+          requestId: req.requestId,
+          roundId: req.roundId,
+          amount: req.amount,
+          result: req.result,
+          rng: req.rng,
+        });
+        return { delivered: true, accepted: answer.accepted, balance: answer.balanceCents, reason: answer.reason };
+      } catch (err) {
+        return { delivered: false, accepted: false, balance: null, reason: err instanceof Error ? err.message : String(err) };
+      }
+    });
+
+    // Nothing can be played until the EGM names the machine. A terminal has no console, so say it on screen.
+    const egmWait =
+      isRetailLaunch && !getEgmId()
+        ? window.setTimeout(() => {
+            if (!getEgmId())
+              dispatch({
+                type: 'toast',
+                kind: 'error',
+                text: `Waiting for this machine's EGM. No session_initialized from ${EGM_WS_URL} yet.`,
+              });
+          }, 10_000)
+        : undefined;
 
     // Set when this effect is torn down (unmount, or React StrictMode's dev
     // double-mount) — a connection we stopped on purpose must not report
@@ -486,7 +575,9 @@ export function useGameState(): { state: GameState; actions: GameActions } {
     return () => {
       disposed = true;
       window.clearTimeout(retry);
+      window.clearTimeout(egmWait);
       unsubscribe();
+      egm?.stop();
       conn.stop().catch(() => undefined);
     };
   }, []);
