@@ -1,9 +1,10 @@
 import { API_BASE } from './base';
 import { EGM_WS_URL } from '../net/egmSocket';
 
-// Retail: the game runs on a cabinet and plays off that EGM's credit meter. The EGM id is swapped for a session token
-//   (POST /api/retail/session). The id comes from the URL (/?egmid=EGM1) or, when the cabinet opens the plain URL the
-//   way it opens the Roulette game, from the EGM's own WebSocket (session_initialized — net/egmSocket).
+// Retail: the game runs on a cabinet and plays off that EGM's credit meter. The EGM's own WebSocket says which
+//   cabinet this is (session_initialized — net/egmSocket); the id is then swapped for a session token
+//   (POST /api/retail/session). Nothing that needs the token starts before that. An id in the URL (/?egmid=EGM1)
+//   is used only when the cabinet socket is turned off (VITE_WEBSOCKET_URL set to an empty value).
 // Online: WSB platform launches the game as /?token=<jwt>.
 // Dev: `npm run dev` without ?token / ?egmid uses GET /api/dev-token, which mints a random demo player. A deployed
 //   build does that only with ?demo — on a cabinet a demo player would show demo credits instead of the machine's.
@@ -23,7 +24,8 @@ const demoAsked = params.has('demo');
 export const isRetailLaunch =
   !!urlEgmId || (!urlToken && !demoAsked && !import.meta.env.DEV && !!EGM_WS_URL);
 
-let egmId: string | null = urlEgmId;
+// With the cabinet socket on, only session_initialized names the cabinet.
+let egmId: string | null = EGM_WS_URL ? null : urlEgmId;
 const egmIdWaiters: ((id: string) => void)[] = [];
 
 /** The cabinet this game runs on (null for an online launch, and on a cabinet until the EGM has said who it is). */
@@ -31,7 +33,7 @@ export function getEgmId(): string | null {
   return egmId;
 }
 
-/** The EGM's WebSocket named the cabinet. Used when the URL didn't name one; the first id wins. */
+/** The EGM's WebSocket named the cabinet. The first id wins. */
 export function setEgmIdFromFeed(id: string): void {
   if (egmId || !isRetailLaunch) return;
   egmId = id;
@@ -53,7 +55,7 @@ let cachedAt = 0;
 async function retailToken(): Promise<string> {
   const age = Date.now() - cachedAt;
   if (cached && age < RETAIL_REFRESH_MS) return cached;
-  // A plain-URL cabinet launch has nothing to play on until the EGM's WebSocket names the machine.
+  // A cabinet launch has nothing to play on until the EGM's WebSocket names the machine.
   const id = await waitForEgmId();
   try {
     const res = await fetch(`${API_BASE}/api/retail/session`, {

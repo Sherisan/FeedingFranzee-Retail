@@ -26,10 +26,11 @@
  * Lenient on input: event names ignore case, `_` and `-` (BILL_INSERTED, bill-insert and session_initialize all work);
  * a Roulette-style { event, egmId, payload: {...} } envelope is read too; `availableCredits` is accepted for `balance`.
  *
- * Which machine: like Roulette, a cabinet can open the plain game URL. The EGM id then comes from the first message
- * that names one (normally session_initialized) and is handed to the API session (api/auth). A launch with ?egmid=
- * keeps that id. Either way, a later message naming a different EGM is ignored, so a misconfigured cabinet can't show
- * another machine's credits.
+ * Start-up: nothing is sent on a connection until session_initialized has arrived on it. Anything else the cabinet
+ * sends first (notes, AFT and cashouts missed while disconnected) is held, then handled in order once it has.
+ *
+ * Which machine: the EGM id comes from session_initialized and is handed to the API session (api/auth). A later message
+ * naming a different EGM is ignored, so a misconfigured cabinet can't show another machine's credits.
  *
  * The socket reconnects forever: 1 s, 2 s, 4 s … up to every 30 s, and at once when the browser comes back online. A
  * handshake that hangs is closed after 10 s and retried. While it is down no bet can be taken (its debit can't reach
@@ -83,7 +84,7 @@ export interface EgmSocket {
 
 export interface EgmSocketOptions {
   url: string;
-  /** The cabinet this game runs on: from ?egmid=, or null until the EGM names it (a plain-URL launch, as Roulette's). */
+  /** The cabinet this game runs on, or null until session_initialized names it. */
   getEgmId: () => string | null;
   /** The EGM named the cabinet while getEgmId() was null. */
   onEgmId?: (egmId: string) => void;
@@ -91,6 +92,13 @@ export interface EgmSocketOptions {
   onStatus?: (connected: boolean) => void;
   /** Something to show on screen. A terminal has no console. */
   onProblem?: (text: string) => void;
+}
+
+/** A parsed message: the event, the message as sent and its fields with any payload envelope flattened. */
+interface Incoming {
+  event: EgmEvent;
+  msg: Record<string, unknown>;
+  p: Record<string, unknown>;
 }
 
 /** Every spelling we accept, with case, `_` and `-` removed. */
@@ -114,6 +122,7 @@ const ASK_TIMEOUT_MS = 6000;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30_000;
 const BALANCE_ASK_GAP_MS = 2000;
+const SESSION_WARN_MS = 10_000;
 const LOG = '[EGM WS]';
 
 /** The URL from VITE_WEBSOCKET_URL (the variable the Roulette FE uses). Set it to an empty value to turn the socket off. */
@@ -127,6 +136,9 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
   let retryTimer: number | undefined;
   let connectTimer: number | undefined;
   let lastBalanceAsk = 0;
+  let ready = false; // session_initialized has arrived on this connection
+  let sessionTimer: number | undefined;
+  const held: Incoming[] = []; // received before session_initialized
   const seen = new Set<string>(); // "event:transactionId" of meter events already shown
   const warnedEgmIds = new Set<string>();
   // debit / credit asks waiting for the cabinet's answer, by requestId
@@ -165,9 +177,12 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
       window.clearTimeout(connectTimer);
       attempts = 0;
       console.info(LOG, 'connected to', opts.url);
-      opts.onStatus?.(true);
-      lastBalanceAsk = 0;
-      askBalance();
+      ready = false;
+      sessionTimer = window.setTimeout(() => {
+        const text = 'Still waiting for the machine to send session_initialized.';
+        console.warn(LOG, text);
+        opts.onProblem?.(text);
+      }, SESSION_WARN_MS);
     };
     socket.onmessage = (e: MessageEvent) => handleRaw(e.data);
     socket.onerror = () => {
@@ -176,6 +191,8 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
     socket.onclose = (e: CloseEvent) => {
       window.clearTimeout(connectTimer);
       if (ws !== socket) return;
+      window.clearTimeout(sessionTimer);
+      ready = false;
       ws = null;
       if (stopped) return;
       if (attempts === 0) console.warn(LOG, `disconnected (code ${e.code}${e.reason ? `, ${e.reason}` : ''})`);
@@ -203,14 +220,14 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
   // ── Outbound ────────────────────────────────────────────────────────────
 
   const send = (event: EgmEvent, fields: Record<string, unknown>) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) return;
     const egmId = opts.getEgmId();
     ws.send(JSON.stringify({ event, ...(egmId ? { egmId } : {}), ...fields }));
   };
 
   const ask = (event: 'debit' | 'credit', fields: EgmAsk): Promise<EgmAnswer> =>
     new Promise<EgmAnswer>((resolve, reject) => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
         reject(new Error("The machine's credit meter isn't connected."));
         return;
       }
@@ -238,6 +255,7 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
 
   /** get_balance, at most once every 2 s. */
   const askBalance = () => {
+    if (!ready) return;
     const now = Date.now();
     if (now - lastBalanceAsk < BALANCE_ASK_GAP_MS) return;
     lastBalanceAsk = now;
@@ -262,6 +280,33 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
       return;
     }
     const p = isRecord(msg.payload) ? { ...msg, ...msg.payload } : msg;
+    const incoming: Incoming = { event, msg, p };
+    if (ready) {
+      deliver(incoming);
+      return;
+    }
+
+    if (event !== 'session_initialized') {
+      console.info(LOG, `holding ${event} until session_initialized`);
+      held.push(incoming);
+      if (held.length > 200) held.shift();
+      return;
+    }
+    if (!isForThisEgm(event, msg.egmId, p.egmId)) return;
+    if (!opts.getEgmId()) {
+      console.warn(LOG, 'ignored session_initialized without an egmId');
+      return;
+    }
+    ready = true;
+    window.clearTimeout(sessionTimer);
+    opts.onStatus?.(true);
+    lastBalanceAsk = 0;
+    held.splice(0).forEach(deliver);
+    deliver(incoming); // last, so its balance is the one that stays on screen
+    askBalance();
+  };
+
+  const deliver = ({ event, msg, p }: Incoming) => {
     if (!isForThisEgm(event, msg.egmId, p.egmId)) return;
 
     if (p.accepted === false || p.success === false)
@@ -333,12 +378,14 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
   connect();
 
   return {
-    isOpen: () => !!ws && ws.readyState === WebSocket.OPEN,
+    isOpen: () => ready && !!ws && ws.readyState === WebSocket.OPEN,
     ask,
     stop: () => {
       stopped = true;
       window.clearTimeout(retryTimer);
       window.clearTimeout(connectTimer);
+      window.clearTimeout(sessionTimer);
+      ready = false;
       window.removeEventListener('online', onOnline);
       failWaiting('The game closed.');
       const socket = ws;
