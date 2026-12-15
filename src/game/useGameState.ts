@@ -4,7 +4,14 @@ import { createGameConnection } from '../api/signalr';
 import { API_BASE } from '../api/base';
 import { getToken } from '../api/auth';
 import { connectionLost, isOnline, onRecovered, recover, startConnectionGuard } from '../net/connectionGuard';
-import { createMeterPairer, EGM_WS_URL, startEgmSocket, type EgmEvent, type MeterChange } from '../net/egmSocket';
+import {
+  createMeterPairer,
+  EGM_WS_URL,
+  startEgmSocket,
+  type CabinetState,
+  type EgmEvent,
+  type MeterChange,
+} from '../net/egmSocket';
 import { getEgmId, isRetailLaunch, setEgmIdFromFeed } from '../api/auth';
 import { getLimits } from '../api/rest';
 import { multiplierToMs, msToMultiplier } from './multiplier';
@@ -28,6 +35,7 @@ import {
 export type ConnStatus = 'connecting' | 'online' | 'reconnecting' | 'offline';
 
 export interface MyBet {
+  betId: string;
   amount: number;
   autoCashOut: number | null;
   cashedOutAt: number | null;
@@ -39,6 +47,8 @@ export interface MyBet {
   dead: boolean;
   /** A promo free bet: a win pays only what's above the stake. */
   free?: boolean;
+  /** Retail: cashed out, and the cabinet is being asked to pay it. The API reports the cash-out once it has answered. */
+  paying?: boolean;
 }
 
 export interface Toast {
@@ -78,6 +88,8 @@ export interface GameState {
     crashMultiplier: number;
   } | null;
   toasts: Toast[];
+  /** Retail: whether the cabinet has confirmed everything so far. While `held`, no new bet is placed (net/egmSocket). */
+  cabinet: CabinetState;
 }
 
 // When the game isn't launched through the platform (no ?token= or ?egmid=), start from a
@@ -85,6 +97,14 @@ export interface GameState {
 // launch starts at 0 and waits for the server's ConnectedAs balance instead.
 const DEMO_BALANCE = Number(import.meta.env.VITE_DEMO_BALANCE ?? 10000) || 10000;
 const launchedWithToken = new URLSearchParams(window.location.search).has('token') || isRetailLaunch;
+
+/**
+ * On a cabinet the meter on the EGM's websocket is the only balance shown. The API (RGS:Provider = Cabinet) books
+ * every bet and win through this game and the websocket, so its own balance figures are at best a copy, and on
+ * connect, before the cabinet has answered anything, they are 0. They are ignored here.
+ */
+const METER_FROM_CABINET = isRetailLaunch && !!EGM_WS_URL;
+const apiBalance = (state: GameState, value: number) => (METER_FROM_CABINET ? state.balance : value);
 
 const initialState: GameState = {
   conn: 'connecting',
@@ -104,6 +124,7 @@ const initialState: GameState = {
   fairness: null,
   lastRoundFairness: null,
   toasts: [],
+  cabinet: { held: METER_FROM_CABINET, tilt: null },
 };
 
 type Action =
@@ -124,17 +145,11 @@ type Action =
   | { type: 'limits'; dto: LimitsDto }
   | { type: 'toast'; kind: Toast['kind']; text: string }
   | { type: 'dismissToast'; id: number }
-  | { type: 'balance'; value: number };
+  | { type: 'balance'; value: number }
+  | { type: 'cabinet'; cabinet: CabinetState }
+  | { type: 'paying'; betId: string };
 
 let toastId = 0;
-
-/**
- * On a cabinet the meter on the EGM's websocket is the only balance shown. The API (RGS:Provider = Cabinet) books
- * every bet and win through this game and the websocket, so its own balance figures are at best a copy, and on
- * connect, before the cabinet has answered anything, they are 0. They are ignored here.
- */
-const METER_FROM_CABINET = isRetailLaunch && !!EGM_WS_URL;
-const apiBalance = (state: GameState, value: number) => (METER_FROM_CABINET ? state.balance : value);
 
 /** A request from the API's Cabinet wallet: a debit or credit for this cabinet's meter. Amount in cents. */
 interface CabinetRequestDto {
@@ -198,6 +213,7 @@ function reducer(state: GameState, action: Action): GameState {
         for (const bet of action.dto.bets) {
           if (bet.playerId === state.me.playerId && bet.slotIndex >= 0 && bet.slotIndex <= 1) {
             myBets[bet.slotIndex] = {
+              betId: bet.betId,
               amount: bet.amount,
               autoCashOut: bet.autoCashOutAt,
               cashedOutAt: bet.cashedOutAt,
@@ -257,7 +273,7 @@ function reducer(state: GameState, action: Action): GameState {
 
     case 'roundCrashed': {
       const myBets = state.myBets.map((bet) =>
-        bet && bet.cashedOutAt == null ? { ...bet, lost: true } : bet,
+        bet && bet.cashedOutAt == null && !bet.paying ? { ...bet, lost: true } : bet,
       );
       return {
         ...state,
@@ -293,6 +309,7 @@ function reducer(state: GameState, action: Action): GameState {
       if (state.me && action.dto.playerId === state.me.playerId) {
         myBets = [...state.myBets];
         myBets[action.dto.slotIndex] = {
+          betId: action.dto.betId,
           amount: action.dto.amount,
           autoCashOut: action.dto.autoCashOutAt,
           cashedOutAt: null,
@@ -377,6 +394,12 @@ function reducer(state: GameState, action: Action): GameState {
     case 'balance':
       return { ...state, balance: action.value };
 
+    case 'cabinet':
+      return { ...state, cabinet: action.cabinet };
+
+    case 'paying':
+      return { ...state, myBets: state.myBets.map((b) => (b?.betId === action.betId ? { ...b, paying: true } : b)) };
+
     default:
       return state;
   }
@@ -399,22 +422,30 @@ export interface GameActions {
 export function useGameState(): { state: GameState; actions: GameActions } {
   const [state, dispatch] = useReducer(reducer, initialState);
   const connRef = useRef<HubConnection | null>(null);
+  // The same as state.cabinet.held, but up to date between renders.
+  const cabinetHeld = useRef(METER_FROM_CABINET);
 
   useEffect(() => {
     const conn = createGameConnection();
     connRef.current = conn;
 
     conn.on('ConnectedAs', (dto: ConnectedAsDto) => dispatch({ type: 'connectedAs', dto }));
-    conn.on('RoundState', (dto: RoundStateDto) =>
-      dispatch({ type: 'roundState', dto, at: performance.now() }),
-    );
-    conn.on('RoundStarted', (dto: RoundStartedDto) =>
-      dispatch({ type: 'roundStarted', dto, at: performance.now() }),
-    );
+    // On a cabinet, every bet of a round that is over needs its credit confirmed before the next bet (egm.roundOver).
+    conn.on('RoundState', (dto: RoundStateDto) => {
+      egm?.roundOver(dto.bets.filter((b) => b.cashedOutAt == null).map((b) => b.betId));
+      dispatch({ type: 'roundState', dto, at: performance.now() });
+    });
+    conn.on('RoundStarted', (dto: RoundStartedDto) => {
+      egm?.roundOver();
+      dispatch({ type: 'roundStarted', dto, at: performance.now() });
+    });
     conn.on('MultiplierUpdated', (value: number) =>
       dispatch({ type: 'multiplier', value, at: performance.now() }),
     );
-    conn.on('RoundCrashed', (dto: RoundCrashedDto) => dispatch({ type: 'roundCrashed', dto }));
+    conn.on('RoundCrashed', (dto: RoundCrashedDto) => {
+      egm?.roundOver();
+      dispatch({ type: 'roundCrashed', dto });
+    });
     conn.on('BetAdded', (dto: BetAddedDto) => dispatch({ type: 'betAdded', dto }));
     conn.on('BetPlaced', (dto: BetPlacedDto) => dispatch({ type: 'betPlaced', dto }));
     conn.on('BetError', (error: string) => dispatch({ type: 'toast', kind: 'error', text: error }));
@@ -456,6 +487,10 @@ export function useGameState(): { state: GameState; actions: GameActions } {
             getEgmId,
             onEgmId: setEgmIdFromFeed,
             onProblem: (text) => dispatch({ type: 'toast', kind: 'error', text }),
+            onState: (cabinet) => {
+              cabinetHeld.current = cabinet.held;
+              dispatch({ type: 'cabinet', cabinet });
+            },
             onMessage: (msg) => {
               if (msg.balance != null) dispatch({ type: 'balance', value: msg.balance });
               const change = METER_CHANGES[msg.event];
@@ -469,6 +504,7 @@ export function useGameState(): { state: GameState; actions: GameActions } {
     // on to the EGM's websocket. The answer goes back to the API, which only takes the bet once the debit is accepted.
     conn.on('Cabinet', async (req: CabinetRequestDto): Promise<CabinetReplyDto> => {
       if (!egm) return { delivered: false, accepted: false, balance: null, reason: 'This game has no cabinet connection.' };
+      if (req.op === 'credit' && req.amount > 0) dispatch({ type: 'paying', betId: req.roundId });
       try {
         const answer = await egm.ask(req.op, {
           requestId: req.requestId,
@@ -482,19 +518,6 @@ export function useGameState(): { state: GameState; actions: GameActions } {
         return { delivered: false, accepted: false, balance: null, reason: err instanceof Error ? err.message : String(err) };
       }
     });
-
-    // Nothing can be played until the EGM names the machine. A terminal has no console, so say it on screen.
-    const egmWait =
-      isRetailLaunch && !getEgmId()
-        ? window.setTimeout(() => {
-            if (!getEgmId())
-              dispatch({
-                type: 'toast',
-                kind: 'error',
-                text: `Waiting for this machine's EGM. No session_initialized from ${EGM_WS_URL} yet.`,
-              });
-          }, 10_000)
-        : undefined;
 
     // Set when this effect is torn down (unmount, or React StrictMode's dev
     // double-mount) — a connection we stopped on purpose must not report
@@ -575,7 +598,6 @@ export function useGameState(): { state: GameState; actions: GameActions } {
     return () => {
       disposed = true;
       window.clearTimeout(retry);
-      window.clearTimeout(egmWait);
       unsubscribe();
       egm?.stop();
       conn.stop().catch(() => undefined);
@@ -595,12 +617,24 @@ export function useGameState(): { state: GameState; actions: GameActions } {
     });
   }, []);
 
+  // Retail: no new bet until the cabinet has confirmed the last one. Cashing out a bet that is riding stays possible.
+  const invokeBet = useCallback(
+    (method: string, ...args: unknown[]) => {
+      if (cabinetHeld.current) {
+        dispatch({ type: 'toast', kind: 'error', text: 'Waiting for the machine to confirm your last bet.' });
+        return;
+      }
+      invoke(method, ...args);
+    },
+    [invoke],
+  );
+
   const actions: GameActions = {
     placeBet: useCallback(
-      (amount, slot, autoCashOut) => invoke('PlaceBet', amount, slot, autoCashOut),
-      [invoke],
+      (amount, slot, autoCashOut) => invokeBet('PlaceBet', amount, slot, autoCashOut),
+      [invokeBet],
     ),
-    placeFreeBet: useCallback((slot, autoCashOut) => invoke('PlaceFreeBet', slot, autoCashOut), [invoke]),
+    placeFreeBet: useCallback((slot, autoCashOut) => invokeBet('PlaceFreeBet', slot, autoCashOut), [invokeBet]),
     cashOut: useCallback((slot) => invoke('CashOut', slot), [invoke]),
     eatFish: useCallback((slot, fishId) => invoke('EatFish', slot, fishId), [invoke]),
     bombHit: useCallback((slot, bombId) => invoke('BombHit', slot, bombId), [invoke]),

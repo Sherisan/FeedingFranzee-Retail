@@ -1,7 +1,7 @@
 /*
  * EGM WebSocket: the cabinet's own connection to the game. Used only for retail launches.
  *
- * Seven events, nothing else. Messages are flat JSON, { event, egmId, ...fields }. Amounts and balances are whole cents
+ * Messages are flat JSON, { event, egmId, ...fields }. Amounts and balances are whole cents
  * on the wire; the game works in Rands.
  *
  *   event                 sent by                         fields
@@ -12,6 +12,10 @@
  *   bill_inserted         cabinet                         transactionId, amount, balance
  *   aft_transfer          cabinet                         transactionId, amount, balance
  *   aft_cashout           cabinet                         transactionId, amount, balance
+ *   cash_ack              game, for each of those three   transactionId
+ *   ping                  cabinet                         anything  →  pong, with the same fields
+ *   error                 cabinet                         message, code (optional)
+ *   error_cleared         cabinet                         -
  *
  * Every cabinet message carries `balance`: the meter after the event. The game shows it as it is and never adds or
  * subtracts, so a message that arrives twice, or a note the cabinet also reported to our API, can't be counted twice.
@@ -23,11 +27,27 @@
  * as a refund. requestId is the API's wallet reference, so a resend carries the same id and moves no money twice.
  * roundId is the bet id (two bets can share a round).
  *
+ * Unanswered credits: a credit is resent every 2 s, with the same requestId, until the cabinet answers it (accepted true or
+ * false). The API's own call gives up sooner and asks again later; it then gets the answer that has come meanwhile.
+ *
+ * Betting stops while the cabinet owes an answer (onState → held): a credit it hasn't answered, a debit it never
+ * answered, or a round that is over while its debit has had no credit. After 2 s without the answer, or while the
+ * connection is down, it is a tilt: the game covers the screen until the cabinet answers (components/CabinetTilt). There is
+ * no time limit on the round itself, because a crash round has no fixed length.
+ *
+ * cash_ack: sent for every bill_inserted, aft_transfer and aft_cashout, also for one it had before and when the game failed
+ * to handle it, so the EGM can drop it from the events it replays. One that is for another machine isn't acknowledged.
+ *
+ * error: the EGM is disconnected or the cabinet has a fault. It is a tilt at once, with the cabinet's own message on screen
+ * for the attendant, until error_cleared or a session_initialized arrives. It answers no debit or credit, even when it
+ * carries a requestId: the money may have moved, so those still wait for their own answer.
+ *
  * Lenient on input: event names ignore case, `_` and `-` (BILL_INSERTED, bill-insert and session_initialize all work);
  * a Roulette-style { event, egmId, payload: {...} } envelope is read too; `availableCredits` is accepted for `balance`.
  *
- * Start-up: nothing is sent on a connection until session_initialized has arrived on it. Anything else the cabinet
- * sends first (notes, AFT and cashouts missed while disconnected) is held, then handled in order once it has.
+ * Start-up: nothing is sent on a connection until session_initialized has arrived on it, except pong. An error is shown at
+ * once (the EGM may be off, so session_initialized isn't coming). Anything else the cabinet sends first (notes, AFT and cashouts missed while disconnected) is held, then handled in order (and acknowledged)
+ * once it has.
  *
  * Which machine: the EGM id comes from session_initialized and is handed to the API session (api/auth). A later message
  * naming a different EGM is ignored, so a misconfigured cabinet can't show another machine's credits.
@@ -75,11 +95,24 @@ export interface EgmAsk {
   rng?: unknown;
 }
 
+/** Whether the cabinet is keeping up. `held` stops new bets; `tilt` also covers the screen. */
+export interface CabinetState {
+  /** An answer is outstanding or the cabinet is disconnected: take no new bet. */
+  held: boolean;
+  /**
+   * Held for too long, or the cabinet reported an error: tell the player. `since` is when it started (Date.now());
+   * `detail` is for the attendant; `message` is the cabinet's own text (kind 'error' only).
+   */
+  tilt: { kind: 'offline' | 'answer' | 'error'; since: number; detail: string; message?: string } | null;
+}
+
 export interface EgmSocket {
   stop: () => void;
   isOpen: () => boolean;
   /** Sends a debit or credit and resolves with the cabinet's answer; rejects when it can't be sent or none comes. */
   ask: (event: 'debit' | 'credit', fields: EgmAsk) => Promise<EgmAnswer>;
+  /** The round is over: every debit needs its credit now, except those of bets still riding (by roundId). */
+  roundOver: (stillRiding?: string[]) => void;
 }
 
 export interface EgmSocketOptions {
@@ -89,9 +122,20 @@ export interface EgmSocketOptions {
   /** The EGM named the cabinet while getEgmId() was null. */
   onEgmId?: (egmId: string) => void;
   onMessage: (message: EgmMessage) => void;
-  onStatus?: (connected: boolean) => void;
+  /** Called at the start and whenever it changes. */
+  onState?: (state: CabinetState) => void;
   /** Something to show on screen. A terminal has no console. */
   onProblem?: (text: string) => void;
+}
+
+/** A debit or credit the cabinet hasn't answered. */
+interface Ask {
+  event: 'debit' | 'credit';
+  fields: EgmAsk;
+  since: number;
+  resendTimer?: number;
+  /** The API's call waiting for the answer. Null once that has given up; a credit is still resent. */
+  waiter: { resolve: (a: EgmAnswer) => void; reject: (e: Error) => void; timer: number } | null;
 }
 
 /** A parsed message: the event, the message as sent and its fields with any payload envelope flattened. */
@@ -122,7 +166,13 @@ const ASK_TIMEOUT_MS = 6000;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30_000;
 const BALANCE_ASK_GAP_MS = 2000;
-const SESSION_WARN_MS = 10_000;
+/** An unanswered credit is sent again this often. */
+const RESEND_MS = 2000;
+/** No answer, or no connection, for this long is a tilt. At start-up the cabinet gets longer (the splash is still up). */
+const TILT_AFTER_MS = 2000;
+const FIRST_CONNECT_MS = 10_000;
+/** An error message longer than this is cut, so it can't push the rest off the screen. */
+const ERROR_TEXT_MAX = 300;
 const LOG = '[EGM WS]';
 
 /** The URL from VITE_WEBSOCKET_URL (the variable the Roulette FE uses). Set it to an empty value to turn the socket off. */
@@ -137,19 +187,102 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
   let connectTimer: number | undefined;
   let lastBalanceAsk = 0;
   let ready = false; // session_initialized has arrived on this connection
-  let sessionTimer: number | undefined;
-  const held: Incoming[] = []; // received before session_initialized
+  let downSince = Date.now(); // when `ready` was last lost
+  let everReady = false;
+  let problem: string | null = null; // why session_initialized was not accepted
+  let fault: { message: string; code: string | null; since: number } | null = null; // the cabinet's last error
+  const early: Incoming[] = []; // received before session_initialized
   const seen = new Set<string>(); // "event:transactionId" of meter events already shown
   const warnedEgmIds = new Set<string>();
-  // debit / credit asks waiting for the cabinet's answer, by requestId
-  const waiting = new Map<string, { resolve: (a: EgmAnswer) => void; reject: (e: Error) => void; timer: number }>();
+  const asks = new Map<string, Ask>(); // by requestId
+  const answered = new Map<string, EgmAnswer>(); // the last credits answered, by requestId
+  // Debits the cabinet took, or may have taken, with no answered credit yet, by roundId.
+  // The value is when the credit became due; null while the bet is still riding.
+  const open = new Map<string, number | null>();
+  let stateTimer: number | undefined;
+  let lastState = '';
 
-  const failWaiting = (why: string) => {
-    for (const [id, w] of waiting) {
-      window.clearTimeout(w.timer);
-      w.reject(new Error(why));
-      waiting.delete(id);
+  const isOpen = () => ready && !!ws && ws.readyState === WebSocket.OPEN;
+
+  // ── What the cabinet still owes us ──────────────────────────────────────
+
+  /** Works out held / tilt, reports it when it changed, and looks again when something is due to become a tilt. */
+  const refresh = () => {
+    window.clearTimeout(stateTimer);
+    if (stopped) return;
+    const now = Date.now();
+    const late: { since: number; detail: string }[] = [];
+    let next = Infinity;
+    const track = (since: number, detail: string) => {
+      if (now - since >= TILT_AFTER_MS) late.push({ since, detail });
+      else next = Math.min(next, since + TILT_AFTER_MS);
+    };
+
+    const owed = new Set<string>(); // bets that are over and not confirmed, by roundId
+    for (const a of asks.values()) {
+      track(a.since, `No answer to ${a.event} ${a.fields.requestId}`);
+      if (a.event === 'credit') owed.add(a.fields.roundId);
     }
+    for (const [roundId, since] of open) {
+      if (since == null || owed.has(roundId)) continue;
+      track(since, `No result confirmed for bet ${roundId}`);
+      owed.add(roundId);
+    }
+    late.sort((a, b) => a.since - b.since);
+
+    let offline = false;
+    if (!ready) {
+      const due = downSince + (everReady ? TILT_AFTER_MS : FIRST_CONNECT_MS);
+      offline = now >= due;
+      if (!offline) next = Math.min(next, due);
+    }
+
+    const unanswered = late.map((l) => l.detail);
+    const offlineDetail =
+      problem ??
+      (ws?.readyState === WebSocket.OPEN
+        ? `Connected to ${opts.url}, waiting for session_initialized`
+        : `No connection to ${opts.url}`);
+    const tilt: CabinetState['tilt'] = fault
+      ? {
+          kind: 'error',
+          since: fault.since,
+          message: fault.message,
+          detail: [...(fault.code ? [`Error ${fault.code}`] : []), ...(offline ? [offlineDetail] : []), ...unanswered].join(' · '),
+        }
+      : offline
+        ? { kind: 'offline', since: Math.min(downSince, late[0]?.since ?? Infinity), detail: offlineDetail }
+        : late.length > 0
+          ? { kind: 'answer', since: late[0].since, detail: unanswered.join(' · ') }
+          : null;
+
+    if (next !== Infinity) stateTimer = window.setTimeout(refresh, Math.max(next - now, 0) + 10);
+
+    const state: CabinetState = { held: !ready || owed.size > 0 || tilt != null, tilt };
+    const key = JSON.stringify(state);
+    if (key === lastState) return;
+    lastState = key;
+    if (tilt) console.warn(LOG, 'betting stopped:', tilt.message ?? '', tilt.detail);
+    opts.onState?.(state);
+  };
+
+  const roundOver = (stillRiding: string[] = []) => {
+    const now = Date.now();
+    for (const [roundId, since] of open) if (since == null && !stillRiding.includes(roundId)) open.set(roundId, now);
+    refresh();
+  };
+
+  /** Nobody is waiting for this answer any more. A credit stays and is resent; a debit may have moved money. */
+  const giveUp = (a: Ask, why: string) => {
+    const waiter = a.waiter;
+    a.waiter = null;
+    if (waiter) window.clearTimeout(waiter.timer);
+    if (a.event === 'debit') {
+      asks.delete(a.fields.requestId);
+      // The API sends the stake back as a credit. Betting stays stopped until the cabinet has answered that.
+      open.set(a.fields.roundId, a.since);
+    }
+    waiter?.reject(new Error(why));
   };
 
   const connect = () => {
@@ -177,12 +310,7 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
       window.clearTimeout(connectTimer);
       attempts = 0;
       console.info(LOG, 'connected to', opts.url);
-      ready = false;
-      sessionTimer = window.setTimeout(() => {
-        const text = 'Still waiting for the machine to send session_initialized.';
-        console.warn(LOG, text);
-        opts.onProblem?.(text);
-      }, SESSION_WARN_MS);
+      refresh();
     };
     socket.onmessage = (e: MessageEvent) => handleRaw(e.data);
     socket.onerror = () => {
@@ -191,14 +319,17 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
     socket.onclose = (e: CloseEvent) => {
       window.clearTimeout(connectTimer);
       if (ws !== socket) return;
-      window.clearTimeout(sessionTimer);
+      if (ready) downSince = Date.now();
       ready = false;
       ws = null;
       if (stopped) return;
       if (attempts === 0) console.warn(LOG, `disconnected (code ${e.code}${e.reason ? `, ${e.reason}` : ''})`);
-      // An answer can't come on a new connection. The API resends credits itself; a debit is simply not taken.
-      failWaiting('The connection to the machine dropped.');
-      opts.onStatus?.(false);
+      // An answer can't come any more. Credits are sent again on the next connection.
+      for (const a of [...asks.values()]) {
+        window.clearTimeout(a.resendTimer);
+        giveUp(a, 'The connection to the machine dropped.');
+      }
+      refresh();
       scheduleRetry();
     };
   };
@@ -219,38 +350,67 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
 
   // ── Outbound ────────────────────────────────────────────────────────────
 
-  const send = (event: EgmEvent, fields: Record<string, unknown>) => {
-    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const send = (event: EgmEvent | 'cash_ack', fields: Record<string, unknown>) => {
+    if (!isOpen()) return;
     const egmId = opts.getEgmId();
-    ws.send(JSON.stringify({ event, ...(egmId ? { egmId } : {}), ...fields }));
+    ws!.send(JSON.stringify({ event, ...(egmId ? { egmId } : {}), ...fields }));
+  };
+
+  const transmit = (a: Ask) => {
+    const { requestId, roundId, amount, result, rng } = a.fields;
+    console.info(LOG, `${a.event} ${requestId} (${amount / 100})`);
+    send(a.event, {
+      requestId,
+      roundId,
+      amount,
+      ...(result != null ? { result } : {}),
+      ...(rng != null ? { rng } : {}),
+    });
+    window.clearTimeout(a.resendTimer);
+    if (a.event === 'credit') a.resendTimer = window.setTimeout(() => isOpen() && transmit(a), RESEND_MS);
   };
 
   const ask = (event: 'debit' | 'credit', fields: EgmAsk): Promise<EgmAnswer> =>
     new Promise<EgmAnswer>((resolve, reject) => {
-      if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      const { requestId } = fields;
+      // The API asking again for a credit the cabinet answered after the API had stopped waiting.
+      const done = answered.get(requestId);
+      if (done) {
+        resolve(done);
+        return;
+      }
+      if (event === 'debit' && !isOpen()) {
         reject(new Error("The machine's credit meter isn't connected."));
         return;
       }
-      // The same request again (the API resending a credit): the newest wait gets the answer.
-      const old = waiting.get(fields.requestId);
-      if (old) {
-        window.clearTimeout(old.timer);
-        old.reject(new Error('Sent again.'));
+      let a = asks.get(requestId);
+      if (a) {
+        // Asked again while it is still being resent: the newest wait gets the answer.
+        if (a.waiter) {
+          window.clearTimeout(a.waiter.timer);
+          a.waiter.reject(new Error('Sent again.'));
+          a.waiter = null;
+        }
+      } else {
+        // The refund of a debit that got no answer, or a credit that is already overdue, has been waiting since then.
+        const since = (event === 'credit' ? open.get(fields.roundId) : null) ?? Date.now();
+        a = { event, fields, since, waiter: null };
+        asks.set(requestId, a);
+        if (isOpen()) transmit(a);
       }
-      const timer = window.setTimeout(() => {
-        waiting.delete(fields.requestId);
-        console.warn(LOG, `no answer to ${event} ${fields.requestId} after ${ASK_TIMEOUT_MS / 1000} s`);
-        reject(new Error("The machine's credit meter didn't answer."));
-      }, ASK_TIMEOUT_MS);
-      waiting.set(fields.requestId, { resolve, reject, timer });
-      console.info(LOG, `${event} ${fields.requestId} (${fields.amount / 100})`);
-      send(event, {
-        requestId: fields.requestId,
-        roundId: fields.roundId,
-        amount: fields.amount,
-        ...(fields.result != null ? { result: fields.result } : {}),
-        ...(fields.rng != null ? { rng: fields.rng } : {}),
-      });
+      if (isOpen()) {
+        const asked = a;
+        const timer = window.setTimeout(() => {
+          console.warn(LOG, `no answer to ${event} ${requestId} after ${ASK_TIMEOUT_MS / 1000} s`);
+          giveUp(asked, "The machine's credit meter didn't answer.");
+          refresh();
+        }, ASK_TIMEOUT_MS);
+        a.waiter = { resolve, reject, timer };
+      } else {
+        // A credit with the cabinet away: it goes out on the next connection.
+        reject(new Error("The machine's credit meter isn't connected."));
+      }
+      refresh();
     });
 
   /** get_balance, at most once every 2 s. */
@@ -274,7 +434,21 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
       return;
     }
     if (!isRecord(msg)) return;
-    const event = typeof msg.event === 'string' ? EVENT_NAMES[msg.event.toLowerCase().replace(/[_\-\s]/g, '')] : undefined;
+    const name = typeof msg.event === 'string' ? msg.event.toLowerCase().replace(/[_\-\s]/g, '') : '';
+    if (name === 'ping') {
+      // "Is the game still there?" Answered at any time, with the ping's own fields, so the cabinet can match the two.
+      // PING gets PONG: an answer the cabinet doesn't recognise would make it report the game as gone.
+      if (ws?.readyState === WebSocket.OPEN)
+        ws.send(
+          JSON.stringify({ ...msg, event: msg.event === 'PING' ? 'PONG' : 'pong', egmId: msg.egmId ?? opts.getEgmId() ?? undefined }),
+        );
+      return;
+    }
+    if (name === 'error' || name === 'errorcleared') {
+      handleError(name === 'errorcleared', isRecord(msg.payload) ? { ...msg, ...msg.payload } : msg);
+      return;
+    }
+    const event = EVENT_NAMES[name];
     if (!event) {
       console.warn(LOG, 'ignored a message with an unknown event', msg.event);
       return;
@@ -288,8 +462,8 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
 
     if (event !== 'session_initialized') {
       console.info(LOG, `holding ${event} until session_initialized`);
-      held.push(incoming);
-      if (held.length > 200) held.shift();
+      early.push(incoming);
+      if (early.length > 200) early.shift(); // not acknowledged, so the EGM sends it again
       return;
     }
     if (!isForThisEgm(event, msg.egmId, p.egmId)) return;
@@ -298,16 +472,44 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
       return;
     }
     ready = true;
-    window.clearTimeout(sessionTimer);
-    opts.onStatus?.(true);
+    everReady = true;
+    problem = null;
     lastBalanceAsk = 0;
-    held.splice(0).forEach(deliver);
+    early.splice(0).forEach(deliver);
     deliver(incoming); // last, so its balance is the one that stays on screen
+    asks.forEach(transmit); // only credits outlive a connection
     askBalance();
+    refresh();
+  };
+
+  /** The cabinet's error event, or the end of it. It never says which machine this is: only session_initialized does. */
+  const handleError = (cleared: boolean, p: Record<string, unknown>) => {
+    const from = asId(p.egmId);
+    const ours = opts.getEgmId();
+    if (from && ours && from.toLowerCase() !== ours.toLowerCase()) {
+      console.warn(LOG, `ignored an error for EGM "${from}"`);
+      return;
+    }
+    if (cleared) fault = null;
+    else {
+      const text = asId(p.message) ?? asId(p.errorMessage) ?? asId(p.error) ?? asId(p.reason);
+      const message = (text ?? 'The machine reported an error.').slice(0, ERROR_TEXT_MAX);
+      const code = asId(p.code) ?? asId(p.errorCode);
+      // The same error sent again keeps the time it started.
+      const since = fault?.message === message && fault.code === code ? fault.since : Date.now();
+      fault = { message, code, since };
+    }
+    refresh();
   };
 
   const deliver = ({ event, msg, p }: Incoming) => {
     if (!isForThisEgm(event, msg.egmId, p.egmId)) return;
+
+    // The cabinet starts afresh, so its last error is over. One that isn't is sent again after this.
+    if (event === 'session_initialized' && fault) {
+      fault = null;
+      refresh();
+    }
 
     if (p.accepted === false || p.success === false)
       console.warn(LOG, `${event} refused by the EGM`, p.reason ?? p.error ?? p.message ?? '');
@@ -329,25 +531,49 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
     console.info(LOG, event, balance == null ? '(no balance)' : `= ${balance}`, amount == null ? '' : `(${amount})`);
 
     // The answer to a debit or credit this game asked for.
-    const requestId = asId(p.requestId);
-    const w = (event === 'debit' || event === 'credit') && requestId ? waiting.get(requestId) : undefined;
-    if (w && requestId) {
-      window.clearTimeout(w.timer);
-      waiting.delete(requestId);
+    const a = event === 'debit' || event === 'credit' ? findAsk(event, p) : undefined;
+    if (a) {
+      const { requestId, roundId } = a.fields;
       const cents = Number(p.balance ?? p.availableCredits);
-      w.resolve({
+      const answer: EgmAnswer = {
         accepted: p.accepted !== false && p.success !== false,
         balanceCents: balance == null || !Number.isFinite(cents) ? null : Math.round(cents),
         reason: typeof (p.reason ?? p.error ?? p.message) === 'string' ? String(p.reason ?? p.error ?? p.message) : null,
-      });
+      };
+      window.clearTimeout(a.resendTimer);
+      asks.delete(requestId);
+      if (a.event === 'credit') {
+        open.delete(roundId);
+        answered.set(requestId, answer);
+        if (answered.size > 200) answered.delete(answered.keys().next().value as string);
+      } else if (answer.accepted) open.set(roundId, null);
+      if (a.waiter) {
+        window.clearTimeout(a.waiter.timer);
+        a.waiter.resolve(answer);
+      }
+      refresh();
     }
     // An answer to get_balance without one would only ask again.
     if (balance == null && event !== 'get_balance') askBalance();
     try {
       opts.onMessage({ event, balance, amount, repeat });
     } catch (err) {
-      console.error(LOG, 'message handler failed', err);
+      console.error(LOG, 'message handler failed', err); // still acknowledged: the EGM only needs to know it arrived
     }
+    if (METER_EVENTS.has(event)) {
+      if (asId(p.transactionId)) send('cash_ack', { transactionId: p.transactionId });
+      else console.warn(LOG, `${event} has no transactionId, so it can't be acknowledged`);
+    }
+  };
+
+  /** The request an answer belongs to: by requestId, or by transactionId or roundId when the answer has no requestId. */
+  const findAsk = (event: 'debit' | 'credit', p: Record<string, unknown>): Ask | undefined => {
+    const requestId = asId(p.requestId);
+    const byId = asks.get(requestId ?? asId(p.transactionId) ?? '');
+    if (byId?.event === event) return byId;
+    const roundId = asId(p.roundId);
+    if (requestId || !roundId) return undefined;
+    return [...asks.values()].find((a) => a.event === event && a.fields.roundId === roundId);
   };
 
   const isForThisEgm = (event: string, ...ids: unknown[]): boolean => {
@@ -368,6 +594,10 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
         console.error(LOG, text, `(${opts.url})`);
         opts.onProblem?.(text);
       }
+      if (!ready) {
+        problem = `The feed is for machine "${id}", this game is playing as "${ours}"`;
+        refresh();
+      }
       console.warn(LOG, `ignored ${event} for EGM "${id}"`);
       return false;
     }
@@ -375,19 +605,24 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
   };
 
   window.addEventListener('online', onOnline);
+  refresh();
   connect();
 
   return {
-    isOpen: () => ready && !!ws && ws.readyState === WebSocket.OPEN,
+    isOpen,
     ask,
+    roundOver,
     stop: () => {
       stopped = true;
       window.clearTimeout(retryTimer);
       window.clearTimeout(connectTimer);
-      window.clearTimeout(sessionTimer);
+      window.clearTimeout(stateTimer);
       ready = false;
       window.removeEventListener('online', onOnline);
-      failWaiting('The game closed.');
+      for (const a of [...asks.values()]) {
+        window.clearTimeout(a.resendTimer);
+        giveUp(a, 'The game closed.');
+      }
       const socket = ws;
       ws = null;
       if (socket) {

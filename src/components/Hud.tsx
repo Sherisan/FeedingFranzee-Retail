@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { formatMoney, formatMultiplier } from '../game/money';
 import type { GameActions, GameState } from '../game/useGameState';
 import type { LiveClock } from '../game/useLiveClock';
@@ -21,11 +21,14 @@ export function Hud({
   live,
   actions,
   freeBets = [],
+  notice,
 }: {
   state: GameState;
   live: LiveClock;
   actions: GameActions;
   freeBets?: FreeBet[];
+  /** Shown above the panel. */
+  notice?: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(true);
   const [activeTab, setActiveTab] = useState(0);
@@ -44,11 +47,12 @@ export function Hud({
   const online = state.conn === 'online';
   const liveBets = [0, 1].filter((i) => {
     const bet = state.myBets[i];
-    return bet != null && state.phase === 'flying' && bet.cashedOutAt == null && !bet.lost && !bet.dead;
+    return bet != null && state.phase === 'flying' && bet.cashedOutAt == null && !bet.lost && !bet.dead && !bet.paying;
   });
 
   return (
     <div className="hud-zone">
+      {notice}
       <div className={`hud-bar glass ${expanded ? '' : 'collapsed'}`}>
         <div className="hud-handle">
           <button className="hud-handle-stat" onClick={toggle}>

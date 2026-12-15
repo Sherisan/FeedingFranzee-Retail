@@ -102,7 +102,7 @@ export function GameArena({
   // still has a live, uncashed bet riding this round.
   const hasLiveBet = SLOTS.some((s) => {
     const b = state.myBets[s];
-    return b != null && b.cashedOutAt == null && !b.lost;
+    return b != null && b.cashedOutAt == null && !b.lost && !b.paying;
   });
 
   // Evolution flash when the player fish levels up mid-flight.

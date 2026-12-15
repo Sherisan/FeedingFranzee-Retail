@@ -51,6 +51,10 @@ export function BetSlot({
   const maxBet = state.limits?.maxBet ?? 10000;
   const myBet = state.myBets[slot];
   const online = state.conn === 'online';
+  // Retail: the cabinet hasn't confirmed the last bet yet (held), or is taking too long (tilt). See net/egmSocket.
+  const { held } = state.cabinet;
+  const tilt = state.cabinet.tilt != null;
+  const canBet = online && !tilt;
   const boost = myBet?.boost ?? 0;
   const settled = myBet != null && (myBet.cashedOutAt != null || myBet.lost || myBet.dead);
   const betRiding = myBet != null && !settled;
@@ -73,6 +77,7 @@ export function BetSlot({
   // Place a queued or auto-play bet as soon as a betting window opens.
   useEffect(() => {
     if (!queued && !autoPlayOn) return;
+    if (held) return; // placed as soon as the cabinet has confirmed the last bet
     if (state.phase !== 'waiting' || myBet != null) return;
     if (!state.roundId || lastPlacedRound.current === state.roundId) return;
     if (autoPlayOn && roundsLeft === 0) {
@@ -90,7 +95,14 @@ export function BetSlot({
     if (autoPlayOn) setRoundsLeft((r) => (r == null ? r : r - 1));
     setQueued(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queued, autoPlayOn, state.phase, state.roundId, myBet]);
+  }, [queued, autoPlayOn, held, state.phase, state.roundId, myBet]);
+
+  // A tilt can last until an attendant comes, so nothing is left armed to bet by itself when it clears.
+  useEffect(() => {
+    if (!tilt) return;
+    setQueued(false);
+    setAutoPlayOn(false);
+  }, [tilt]);
 
   const toggleAutoPlay = () => {
     setAutoPlayOn((on) => {
@@ -100,11 +112,23 @@ export function BetSlot({
   };
 
   const placeNow = () => {
+    if (held) {
+      setQueued(true);
+      return;
+    }
     lastPlacedRound.current = state.roundId;
     actions.placeBet(clamp(amount), slot, autoCashOut);
   };
 
   const renderMainButton = () => {
+    if (betRiding && myBet!.paying) {
+      return (
+        <button className="main-btn placed" disabled>
+          <span className="main-btn-title">CASHED OUT</span>
+          <span className="main-btn-meta">waiting for the machine</span>
+        </button>
+      );
+    }
     if (betRiding && state.phase === 'flying') {
       const effective = live.multiplier * (1 + boost);
       return (
@@ -142,14 +166,14 @@ export function BetSlot({
     const affordable = clamp(amount) <= state.balance;
     if (state.phase === 'waiting' && myBet == null) {
       return (
-        <button className="main-btn feed" disabled={!online || !affordable} onClick={placeNow}>
+        <button className="main-btn feed" disabled={!canBet || !affordable} onClick={placeNow}>
           <span className="main-btn-title">FEED</span>
           <span className="main-btn-amount">{formatMoney(clamp(amount), currency)}</span>
         </button>
       );
     }
     return (
-      <button className="main-btn feed next" disabled={!online || !affordable} onClick={() => setQueued(true)}>
+      <button className="main-btn feed next" disabled={!canBet || !affordable} onClick={() => setQueued(true)}>
         <span className="main-btn-title">FEED</span>
         <span className="main-btn-meta">next round · {formatMoney(clamp(amount), currency)}</span>
       </button>
@@ -235,7 +259,7 @@ export function BetSlot({
               <input
                 type="checkbox"
                 checked={autoPlayOn}
-                disabled={betRiding && !autoPlayOn}
+                disabled={(betRiding || tilt) && !autoPlayOn}
                 onChange={toggleAutoPlay}
               />
               <span>Auto-play</span>
@@ -258,7 +282,7 @@ export function BetSlot({
         {freeBet && state.phase === 'waiting' && myBet == null && !autoPlayOn && !queued && (
           <button
             className="free-bet-btn"
-            disabled={!online}
+            disabled={!canBet || held}
             onClick={() => {
               lastPlacedRound.current = state.roundId;
               actions.placeFreeBet(slot, autoCashOut);

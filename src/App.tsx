@@ -12,6 +12,7 @@ import { Hud } from './components/Hud';
 import { GameMenu } from './components/GameMenu';
 import { Toasts } from './components/Toasts';
 import { SplashScreen } from './components/SplashScreen';
+import { CabinetTilt, CabinetTiltBar } from './components/CabinetTilt';
 import { usePromos } from './promo/usePromos';
 import { PromoBanner, PromoButton, PromoPanel } from './promo/PromoCenter';
 import { formatMoney } from './game/money';
@@ -70,6 +71,11 @@ export default function App() {
   // take whichever is present in case only one slot has an active bet.
   const boost = Math.max(state.myBets[0]?.boost ?? 0, state.myBets[1]?.boost ?? 0);
 
+  // Retail: a bet that can still be cashed out.
+  const riding =
+    state.phase !== 'crashed' &&
+    state.myBets.some((bet) => bet != null && bet.cashedOutAt == null && !bet.lost && !bet.dead && !bet.paying);
+
   return (
     <div className="game-root">
       <GameArena state={state} live={live} schedule={schedule} actions={actions} />
@@ -115,7 +121,13 @@ export default function App() {
       <PromoBanner event={announcement} onDone={dismissAnnouncement} />
 
       <LiveBets state={state} />
-      <Hud state={state} live={live} actions={actions} freeBets={promos?.freeBets} />
+      <Hud
+        state={state}
+        live={live}
+        actions={actions}
+        freeBets={promos?.freeBets}
+        notice={riding ? <CabinetTiltBar tilt={state.cabinet.tilt} /> : null}
+      />
       <Toasts toasts={state.toasts} actions={actions} />
       {splashDone && tutorialOpen && (
         <Tutorial
@@ -126,6 +138,7 @@ export default function App() {
         />
       )}
       <SplashScreen state={state} onDone={() => setSplashDone(true)} />
+      {!riding && <CabinetTilt tilt={state.cabinet.tilt} />}
     </div>
   );
 }
