@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { formatMoney, formatMultiplier } from '../game/money';
 import type { GameActions, GameState } from '../game/useGameState';
 import type { LiveClock } from '../game/useLiveClock';
@@ -6,15 +6,15 @@ import { BetSlot } from './BetSlot';
 import type { FreeBet } from '../promo/promoApi';
 
 /**
- * Bottom HUD — collapsible balance handle + two independent bet slots.
+ * Bottom HUD — balance row + two independent bet slots.
  * On narrow screens only one slot renders at a time (BET 1 / BET 2 tabs) so
  * its action button is always fully on-screen instead of risking getting
  * clipped by a scrollable two-card stack; wide screens show both side by
  * side and the tabs disappear (see the bet-slot-hidden media query).
  *
- * The panel folds away when a round starts so it doesn't cover the arena,
- * and reopens for the next betting window. While folded, each live bet gets
- * a one-tap CASH OUT button right in the handle.
+ * Retail: the panel is always open, also while a round is running. With tabs,
+ * a live bet on the tab you can't see gets its CASH OUT button in the balance
+ * row, so both bets stay one tap away.
  */
 export function Hud({
   state,
@@ -30,39 +30,28 @@ export function Hud({
   /** Shown above the panel. */
   notice?: ReactNode;
 }) {
-  const [expanded, setExpanded] = useState(true);
   const [activeTab, setActiveTab] = useState(0);
   const currency = state.me?.currency ?? 'ZAR';
-  const toggle = () => setExpanded((e) => !e);
-
-  // Only react to phase *changes*, so a manual open/close mid-phase sticks.
-  const lastPhase = useRef(state.phase);
-  useEffect(() => {
-    if (state.phase === lastPhase.current) return;
-    lastPhase.current = state.phase;
-    if (state.phase === 'flying') setExpanded(false);
-    else if (state.phase === 'waiting') setExpanded(true);
-  }, [state.phase]);
 
   const online = state.conn === 'online';
-  const liveBets = [0, 1].filter((i) => {
+  const hiddenLiveBets = [0, 1].filter((i) => {
     const bet = state.myBets[i];
-    return bet != null && state.phase === 'flying' && bet.cashedOutAt == null && !bet.lost && !bet.dead && !bet.paying;
+    return i !== activeTab && bet != null && state.phase === 'flying' && bet.cashedOutAt == null && !bet.lost && !bet.dead && !bet.paying;
   });
 
   return (
     <div className="hud-zone">
       {notice}
-      <div className={`hud-bar glass ${expanded ? '' : 'collapsed'}`}>
+      <div className="hud-bar glass">
         <div className="hud-handle">
-          <button className="hud-handle-stat" onClick={toggle}>
+          <div className="hud-handle-stat">
             <span className="hud-label">Balance</span>
             <span className="hud-value">{formatMoney(state.balance, currency)}</span>
-          </button>
+          </div>
 
-          {!expanded && liveBets.length > 0 && (
+          {hiddenLiveBets.length > 0 && (
             <div className="quick-cashouts">
-              {liveBets.map((i) => {
+              {hiddenLiveBets.map((i) => {
                 const bet = state.myBets[i]!;
                 const effective = live.multiplier * (1 + (bet.boost ?? 0));
                 return (
@@ -73,7 +62,7 @@ export function Hud({
                     onClick={() => actions.cashOut(i)}
                   >
                     <span className="main-btn-sub">
-                      CASH OUT{liveBets.length > 1 ? ` BET ${i + 1}` : ''} {formatMultiplier(effective)}
+                      CASH OUT BET {i + 1} {formatMultiplier(effective)}
                     </span>
                     <span>{formatMoney(bet.amount * effective - (bet.free ? bet.amount : 0), currency)}</span>
                   </button>
@@ -81,17 +70,10 @@ export function Hud({
               })}
             </div>
           )}
-
-          <button
-            className={`hud-chevron ${expanded ? 'up' : 'down'}`}
-            onClick={toggle}
-            aria-label={expanded ? 'Hide bets' : 'Show bets'}
-          />
         </div>
 
-        {/* Always mounted — just hidden while folded (see .hud-bar.collapsed) — so
-            each slot's auto-play, auto-cashout and queued bet survive the fold
-            that happens at every round start. */}
+        {/* Both slots stay mounted — the tabs only hide one — so auto-play,
+            auto-cashout and a queued bet survive switching tabs. */}
         <div className="bet-tabs">
           {[0, 1].map((i) => (
             <button

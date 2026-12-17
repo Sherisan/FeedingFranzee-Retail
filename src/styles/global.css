@@ -418,7 +418,7 @@ input[type='number'] { -moz-appearance: textfield; appearance: textfield; }
   transition: width 0.2s linear;
 }
 
-/* ── Bottom HUD — collapsible handle + two bet slots ─────────────── */
+/* ── Bottom HUD — balance row + two bet slots ────────────────────── */
 .hud-zone {
   position: absolute; bottom: 0; left: 0; right: 0; z-index: 10;
   padding: 16px 24px; display: flex; justify-content: center;
@@ -434,7 +434,7 @@ input[type='number'] { -moz-appearance: textfield; appearance: textfield; }
 }
 .hud-handle-stat { display: flex; align-items: baseline; gap: 8px; flex-shrink: 0; padding: 0 4px; }
 
-/* One-tap cash-out shown in the folded handle while a bet is live. */
+/* One-tap cash-out for a live bet on the tab that isn't showing (narrow screens). */
 .quick-cashouts {
   flex: 1; min-width: 0;
   display: flex; justify-content: center; gap: 10px;
@@ -446,19 +446,6 @@ input[type='number'] { -moz-appearance: textfield; appearance: textfield; }
 .hud-label { font: 700 11px var(--font-ui); color: var(--label); text-transform: uppercase; }
 .hud-value { font: 800 18px var(--font-mono); color: #fff; white-space: nowrap; }
 .hud-value.gold { color: var(--gold); }
-.hud-chevron {
-  position: relative; flex-shrink: 0;
-  width: 26px; height: 26px; border-radius: 50%;
-  background: rgba(255, 255, 255, 0.06); border: 1px solid var(--glass-border);
-}
-.hud-chevron::before {
-  content: ''; position: absolute; left: 50%; top: 42%;
-  width: 7px; height: 7px;
-  border-right: 2px solid var(--cyan); border-bottom: 2px solid var(--cyan);
-  transform: translate(-50%, -50%) rotate(45deg);
-  transition: transform 0.2s;
-}
-.hud-chevron.up::before { transform: translate(-50%, -50%) rotate(-135deg); }
 
 /* BET 1 / BET 2 tab switcher — narrow-screen only (hidden once the grid
    goes two-column below), so exactly one full bet-slot card is ever on
@@ -484,11 +471,9 @@ input[type='number'] { -moz-appearance: textfield; appearance: textfield; }
 }
 .bet-slot-hidden { display: none; }
 .bet-slot-visible { display: contents; }
-/* Folded HUD: slots stay mounted (auto-play state lives in them), just hidden. */
-.hud-bar.collapsed .bet-tabs, .hud-bar.collapsed .bet-slots-grid { display: none; }
 @media (min-width: 820px) {
   .bet-slots-grid { grid-template-columns: 1fr 1fr; }
-  .bet-tabs { display: none; }
+  .bet-tabs, .quick-cashouts { display: none; }
   .bet-slot-hidden, .bet-slot-visible { display: contents; }
 }
 
@@ -618,7 +603,7 @@ input[type='number'] { -moz-appearance: textfield; appearance: textfield; }
 }
 .main-btn.placed:disabled { opacity: 1; cursor: default; }
 
-/* Folded-panel quick cash-out reuses .main-btn.cashout */
+/* The balance row's quick cash-out reuses .main-btn.cashout */
 .main-btn-sub { font: 800 10px var(--font-ui); letter-spacing: 1.5px; }
 
 /* ── Toasts ─────────────────────────────────────────────────────── */
