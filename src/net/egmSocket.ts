@@ -176,7 +176,7 @@ const ERROR_TEXT_MAX = 300;
 const LOG = '[EGM WS]';
 
 /** The URL from VITE_WEBSOCKET_URL (the variable the Roulette FE uses). Set it to an empty value to turn the socket off. */
-export const EGM_WS_URL: string = import.meta.env.VITE_WEBSOCKET_URL ?? 'ws://localhost:5000/ws/roulette';
+export const EGM_WS_URL: string = import.meta.env.VITE_WEBSOCKET_URL ?? 'ws://localhost:5000/ws/crashgames';
 
 /** Connects and keeps the socket connected until stop() is called. */
 export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
