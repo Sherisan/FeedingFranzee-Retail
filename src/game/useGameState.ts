@@ -10,6 +10,7 @@ import {
   startEgmSocket,
   type CabinetState,
   type EgmEvent,
+  type EgmSocket,
   type MeterChange,
 } from '../net/egmSocket';
 import { getEgmId, isRetailLaunch, setEgmIdFromFeed } from '../api/auth';
@@ -90,6 +91,8 @@ export interface GameState {
   toasts: Toast[];
   /** Retail: whether the cabinet has confirmed everything so far. While `held`, no new bet is placed (net/egmSocket). */
   cabinet: CabinetState;
+  /** Goes up each time auto-play must stop on every bet slot (the machine refused a stake). */
+  autoplayStops: number;
 }
 
 // When the game isn't launched through the platform (no ?token= or ?egmid=), start from a
@@ -125,6 +128,7 @@ const initialState: GameState = {
   lastRoundFairness: null,
   toasts: [],
   cabinet: { held: METER_FROM_CABINET, tilt: null },
+  autoplayStops: 0,
 };
 
 type Action =
@@ -147,6 +151,7 @@ type Action =
   | { type: 'dismissToast'; id: number }
   | { type: 'balance'; value: number }
   | { type: 'cabinet'; cabinet: CabinetState }
+  | { type: 'stopAutoplay'; text: string }
   | { type: 'paying'; betId: string };
 
 let toastId = 0;
@@ -397,6 +402,9 @@ function reducer(state: GameState, action: Action): GameState {
     case 'cabinet':
       return { ...state, cabinet: action.cabinet };
 
+    case 'stopAutoplay':
+      return { ...state, autoplayStops: state.autoplayStops + 1, toasts: pushToast(state.toasts, 'info', action.text) };
+
     case 'paying':
       return { ...state, myBets: state.myBets.map((b) => (b?.betId === action.betId ? { ...b, paying: true } : b)) };
 
@@ -417,6 +425,8 @@ export interface GameActions {
   /** For promo awards: a toast, and the balance after a promo payout. */
   notify: (kind: Toast['kind'], text: string) => void;
   setBalance: (value: number) => void;
+  /** A bet slot's auto-play started or stopped. On a cabinet it is reported as autoplay_status (net/egmSocket). */
+  setAutoplay: (slot: number, on: boolean) => void;
 }
 
 export function useGameState(): { state: GameState; actions: GameActions } {
@@ -424,6 +434,9 @@ export function useGameState(): { state: GameState; actions: GameActions } {
   const connRef = useRef<HubConnection | null>(null);
   // The same as state.cabinet.held, but up to date between renders.
   const cabinetHeld = useRef(METER_FROM_CABINET);
+  const egmRef = useRef<EgmSocket | null>(null);
+  // Whether auto-play is on, per bet slot (actions.setAutoplay).
+  const autoplaySlots = useRef([false, false]);
 
   useEffect(() => {
     const conn = createGameConnection();
@@ -499,6 +512,8 @@ export function useGameState(): { state: GameState; actions: GameActions } {
             },
           })
         : null;
+    egmRef.current = egm;
+    egm?.setAutoplay(autoplaySlots.current.some(Boolean));
 
     // The API's Cabinet wallet: every stake, win, refund and lost bet (credit 0) for this cabinet comes here and goes
     // on to the EGM's websocket. The answer goes back to the API, which only takes the bet once the debit is accepted.
@@ -513,6 +528,10 @@ export function useGameState(): { state: GameState; actions: GameActions } {
           result: req.result,
           rng: req.rng,
         });
+        // A refused stake (not enough credits, most often) stops auto-play: it would only be refused again. The API's
+        // BetError says why; the cabinet is told auto-play is off (autoplay_status).
+        if (req.op === 'debit' && !answer.accepted && autoplaySlots.current.some(Boolean))
+          dispatch({ type: 'stopAutoplay', text: 'Auto-play stopped.' });
         return { delivered: true, accepted: answer.accepted, balance: answer.balanceCents, reason: answer.reason };
       } catch (err) {
         return { delivered: false, accepted: false, balance: null, reason: err instanceof Error ? err.message : String(err) };
@@ -599,6 +618,7 @@ export function useGameState(): { state: GameState; actions: GameActions } {
       disposed = true;
       window.clearTimeout(retry);
       unsubscribe();
+      egmRef.current = null;
       egm?.stop();
       conn.stop().catch(() => undefined);
     };
@@ -642,6 +662,10 @@ export function useGameState(): { state: GameState; actions: GameActions } {
     dismissToast: useCallback((id) => dispatch({ type: 'dismissToast', id }), []),
     notify: useCallback((kind, text) => dispatch({ type: 'toast', kind, text }), []),
     setBalance: useCallback((value) => dispatch({ type: 'balance', value }), []),
+    setAutoplay: useCallback((slot, on) => {
+      autoplaySlots.current[slot] = on;
+      egmRef.current?.setAutoplay(autoplaySlots.current.some(Boolean));
+    }, []),
   };
 
   return { state, actions };

@@ -86,6 +86,11 @@ export function BetSlot({
     }
     const betAmt = clamp(amount);
     if (betAmt > state.balance) {
+      // No bet the credits can't cover. Auto-play stops and doesn't start again by itself when credits are added.
+      actions.notify(
+        'error',
+        `BET ${slot + 1}: not enough credits for ${formatMoney(betAmt, currency)}.${autoPlayOn ? ' Auto-play stopped.' : ''}`,
+      );
       setAutoPlayOn(false);
       setQueued(false);
       return;
@@ -103,6 +108,17 @@ export function BetSlot({
     setQueued(false);
     setAutoPlayOn(false);
   }, [tilt]);
+
+  // The machine refused a stake while auto-play was on (game/useGameState): stop, as for a tilt.
+  useEffect(() => {
+    if (state.autoplayStops === 0) return;
+    setQueued(false);
+    setAutoPlayOn(false);
+  }, [state.autoplayStops]);
+
+  // On a cabinet, auto-play starting and stopping is reported to it (autoplay_status).
+  useEffect(() => actions.setAutoplay(slot, autoPlayOn), [actions.setAutoplay, slot, autoPlayOn]);
+  useEffect(() => () => actions.setAutoplay(slot, false), [actions.setAutoplay, slot]);
 
   const toggleAutoPlay = () => {
     setAutoPlayOn((on) => {

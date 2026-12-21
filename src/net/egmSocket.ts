@@ -1,5 +1,6 @@
 /*
  * EGM WebSocket: the cabinet's own connection to the game. Used only for retail launches.
+ * Follows GameOn's "Cabinet WebSocket Events", version 2 (14 December 2026).
  *
  * Messages are flat JSON, { event, egmId, ...fields }. Amounts and balances are whole cents
  * on the wire; the game works in Rands.
@@ -7,15 +8,19 @@
  *   event                 sent by                         fields
  *   session_initialized   cabinet, on every connection    egmId, balance, currency
  *   get_balance           game asks, cabinet answers      requestId  →  requestId, balance
- *   debit                 cabinet                         requestId or transactionId, roundId, amount, balance, accepted
- *   credit                cabinet                         requestId or transactionId, roundId, amount, balance, accepted
+ *   debit                 game asks, cabinet answers      requestId, roundId, amount  →  the same + accepted, balance, reason
+ *   credit                game asks, cabinet answers      requestId, roundId, amount  →  the same + accepted, balance, reason
  *   bill_inserted         cabinet                         transactionId, amount, balance
  *   aft_transfer          cabinet                         transactionId, amount, balance
  *   aft_cashout           cabinet                         transactionId, amount, balance
  *   cash_ack              game, for each of those three   transactionId
  *   ping                  cabinet                         anything  →  pong, with the same fields
+ *   autoplay_status       game                            enabled
+ *   autoplay_status_ack   cabinet, for autoplay_status    enabled (receipt only)
  *   error                 cabinet                         message, code (optional)
  *   error_cleared         cabinet                         -
+ *
+ * UI_DISCONNECTED goes from the cabinet websocket to the EGM, not to the game. If one arrives here it is ignored.
  *
  * Every cabinet message carries `balance`: the meter after the event. The game shows it as it is and never adds or
  * subtracts, so a message that arrives twice, or a note the cabinet also reported to our API, can't be counted twice.
@@ -35,8 +40,15 @@
  * connection is down, it is a tilt: the game covers the screen until the cabinet answers (components/CabinetTilt). There is
  * no time limit on the round itself, because a crash round has no fixed length.
  *
- * cash_ack: sent for every bill_inserted, aft_transfer and aft_cashout, also for one it had before and when the game failed
- * to handle it, so the EGM can drop it from the events it replays. One that is for another machine isn't acknowledged.
+ * cash_ack: sent for a bill_inserted, aft_transfer or aft_cashout once the game has recorded it: shown its balance and
+ * toast, and kept its transactionId (in localStorage, per machine, so a reload doesn't forget it). A replay of one already
+ * recorded is acknowledged again but not handled again. If handling fails, no cash_ack is sent: the cabinet replays the
+ * event and the EGM stays in tilt until it is acknowledged. One that is for another machine isn't acknowledged.
+ *
+ * autoplay_status: { enabled } whenever auto-play starts or stops (enabled = auto-play is on for either bet slot), and
+ * again after every session_initialized so the cabinet has the current state. The ack only confirms receipt. When
+ * auto-play can't cover the next bet, or the cabinet refuses a debit, auto-play stops (components/BetSlot) and this
+ * reports it. It never starts again by itself.
  *
  * error: the EGM is disconnected or the cabinet has a fault. It is a tilt at once, with the cabinet's own message on screen
  * for the attendant, until error_cleared or a session_initialized arrives. It answers no debit or credit, even when it
@@ -45,9 +57,12 @@
  * Lenient on input: event names ignore case, `_` and `-` (BILL_INSERTED, bill-insert and session_initialize all work);
  * a Roulette-style { event, egmId, payload: {...} } envelope is read too; `availableCredits` is accepted for `balance`.
  *
- * Start-up: nothing is sent on a connection until session_initialized has arrived on it, except pong. An error is shown at
- * once (the EGM may be off, so session_initialized isn't coming). Anything else the cabinet sends first (notes, AFT and cashouts missed while disconnected) is held, then handled in order (and acknowledged)
- * once it has.
+ * Start-up and reconnects: session_initialized comes first on every connection, with the meter as it was before the cash
+ * events the game hasn't acknowledged. Those are then replayed oldest first, each with its own balance, so the screen ends
+ * on the last one. Nothing is sent on a connection until session_initialized has arrived on it, except pong. An error is
+ * shown at once (the EGM may be off, so session_initialized isn't coming). A cash event that comes before
+ * session_initialized anyway is held and handled straight after it. Then the game resends the credits it is still owed
+ * an answer for and its autoplay status, and asks for the balance.
  *
  * Which machine: the EGM id comes from session_initialized and is handed to the API session (api/auth). A later message
  * naming a different EGM is ignored, so a misconfigured cabinet can't show another machine's credits.
@@ -113,6 +128,8 @@ export interface EgmSocket {
   ask: (event: 'debit' | 'credit', fields: EgmAsk) => Promise<EgmAnswer>;
   /** The round is over: every debit needs its credit now, except those of bets still riding (by roundId). */
   roundOver: (stillRiding?: string[]) => void;
+  /** Auto-play is on (for either bet slot) or off. The cabinet is told when it changes (autoplay_status). */
+  setAutoplay: (enabled: boolean) => void;
 }
 
 export interface EgmSocketOptions {
@@ -159,6 +176,11 @@ const EVENT_NAMES: Record<string, EgmEvent> = {
 };
 /** Money that reaches the meter without the game asking. The cabinet re-sends these after a reconnect. */
 const METER_EVENTS = new Set<EgmEvent>(['bill_inserted', 'aft_transfer', 'aft_cashout']);
+/** Control messages that need nothing from the game (spelled as in EVENT_NAMES). */
+const NOT_FOR_THE_GAME = new Set(['uidisconnected', 'pong', 'cashack', 'autoplaystatus']);
+/** The transactionIds of the cash events recorded last, per machine, so a replay is never handled twice. */
+const RECORDED_KEY = 'feedingfranzee:egm-cash:';
+const RECORDED_MAX = 500;
 
 const CONNECT_TIMEOUT_MS = 10_000;
 /** Shorter than the API's own wait (RGS:Cabinet:TimeoutSeconds, 8 s), so the API always gets an answer from the game. */
@@ -192,7 +214,8 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
   let problem: string | null = null; // why session_initialized was not accepted
   let fault: { message: string; code: string | null; since: number } | null = null; // the cabinet's last error
   const early: Incoming[] = []; // received before session_initialized
-  const seen = new Set<string>(); // "event:transactionId" of meter events already shown
+  let recorded: { egmId: string; ids: string[]; set: Set<string> } | null = null; // see recordedIds()
+  let autoplay = false; // auto-play is on (setAutoplay)
   const warnedEgmIds = new Set<string>();
   const asks = new Map<string, Ask>(); // by requestId
   const answered = new Map<string, EgmAnswer>(); // the last credits answered, by requestId
@@ -350,10 +373,51 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
 
   // ── Outbound ────────────────────────────────────────────────────────────
 
-  const send = (event: EgmEvent | 'cash_ack', fields: Record<string, unknown>) => {
+  const send = (event: EgmEvent | 'cash_ack' | 'autoplay_status', fields: Record<string, unknown>) => {
     if (!isOpen()) return;
     const egmId = opts.getEgmId();
     ws!.send(JSON.stringify({ event, ...(egmId ? { egmId } : {}), ...fields }));
+  };
+
+  /** Sent on every change, and after each session_initialized. send() drops it while not connected. */
+  const sendAutoplay = () => send('autoplay_status', { enabled: autoplay });
+
+  const setAutoplay = (enabled: boolean) => {
+    if (enabled === autoplay) return;
+    autoplay = enabled;
+    console.info(LOG, `autoplay_status ${enabled}`);
+    sendAutoplay();
+  };
+
+  // ── Cash events this machine has recorded ───────────────────────────────
+
+  /** The transactionIds recorded for this machine, oldest first. Read from localStorage on first use. */
+  const recordedIds = () => {
+    const egmId = (opts.getEgmId() ?? '').toLowerCase();
+    if (recorded?.egmId !== egmId) {
+      let ids: string[] = [];
+      try {
+        const saved: unknown = JSON.parse(localStorage.getItem(RECORDED_KEY + egmId) ?? '[]');
+        if (Array.isArray(saved)) ids = saved.filter((id): id is string => typeof id === 'string');
+      } catch {
+        /* nothing saved, or storage is off: start empty */
+      }
+      recorded = { egmId, ids, set: new Set(ids) };
+    }
+    return recorded;
+  };
+
+  const record = (txn: string) => {
+    const r = recordedIds();
+    r.ids.push(txn);
+    r.set.add(txn);
+    while (r.ids.length > RECORDED_MAX) r.set.delete(r.ids.shift()!);
+    try {
+      localStorage.setItem(RECORDED_KEY + r.egmId, JSON.stringify(r.ids));
+    } catch (err) {
+      // Still recorded for as long as the page is open; only a reload would forget it.
+      console.warn(LOG, "couldn't save the cash events recorded so far", err);
+    }
   };
 
   const transmit = (a: Ask) => {
@@ -448,6 +512,15 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
       handleError(name === 'errorcleared', isRecord(msg.payload) ? { ...msg, ...msg.payload } : msg);
       return;
     }
+    if (name === 'autoplaystatusack') {
+      const p = isRecord(msg.payload) ? { ...msg, ...msg.payload } : msg;
+      console.info(LOG, `autoplay_status_ack ${String(p.enabled)}`);
+      return;
+    }
+    if (NOT_FOR_THE_GAME.has(name)) {
+      console.info(LOG, `ignored ${String(msg.event)}: nothing for the game to do`);
+      return;
+    }
     const event = EVENT_NAMES[name];
     if (!event) {
       console.warn(LOG, 'ignored a message with an unknown event', msg.event);
@@ -475,9 +548,10 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
     everReady = true;
     problem = null;
     lastBalanceAsk = 0;
+    deliver(incoming); // first: its balance is the meter before the cash events replayed after it
     early.splice(0).forEach(deliver);
-    deliver(incoming); // last, so its balance is the one that stays on screen
     asks.forEach(transmit); // only credits outlive a connection
+    sendAutoplay();
     askBalance();
     refresh();
   };
@@ -517,18 +591,11 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
     const balance = centsToRands(p.balance ?? p.availableCredits);
     const amount = event === 'session_initialized' || event === 'get_balance' ? null : centsToRands(p.amount);
 
-    let repeat = false;
-    const txn = asId(p.transactionId) ?? asId(p.requestId);
-    if (METER_EVENTS.has(event) && txn) {
-      const key = `${event}:${txn}`;
-      repeat = seen.has(key);
-      if (!repeat) {
-        seen.add(key);
-        if (seen.size > 200) seen.delete(seen.values().next().value as string);
-      }
-    }
+    // A cash event is handled once per transactionId, also across reloads.
+    const txn = METER_EVENTS.has(event) ? (asId(p.transactionId) ?? asId(p.requestId)) : null;
+    const repeat = txn != null && recordedIds().set.has(txn);
 
-    console.info(LOG, event, balance == null ? '(no balance)' : `= ${balance}`, amount == null ? '' : `(${amount})`);
+    console.info(LOG, event, balance == null ? '(no balance)' : `= ${balance}`, amount == null ? '' : `(${amount})`, repeat ? 'again' : '');
 
     // The answer to a debit or credit this game asked for.
     const a = event === 'debit' || event === 'credit' ? findAsk(event, p) : undefined;
@@ -553,14 +620,19 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
       }
       refresh();
     }
-    // An answer to get_balance without one would only ask again.
-    if (balance == null && event !== 'get_balance') askBalance();
+    // An answer to get_balance without one would only ask again. A replay carries the meter as it was then, which may
+    // be out of date by now (a bet since), so the current one is asked for too.
+    if ((balance == null && event !== 'get_balance') || repeat) askBalance();
     try {
       opts.onMessage({ event, balance, amount, repeat });
     } catch (err) {
-      console.error(LOG, 'message handler failed', err); // still acknowledged: the EGM only needs to know it arrived
+      // Not recorded, so not acknowledged: the cabinet sends it again, and the EGM stays in tilt until it is.
+      if (METER_EVENTS.has(event)) console.error(LOG, `${event} ${txn ?? ''} couldn't be handled, so it isn't acknowledged`, err);
+      else console.error(LOG, 'message handler failed', err);
+      return;
     }
     if (METER_EVENTS.has(event)) {
+      if (txn && !repeat) record(txn);
       if (asId(p.transactionId)) send('cash_ack', { transactionId: p.transactionId });
       else console.warn(LOG, `${event} has no transactionId, so it can't be acknowledged`);
     }
@@ -612,6 +684,7 @@ export function startEgmSocket(opts: EgmSocketOptions): EgmSocket {
     isOpen,
     ask,
     roundOver,
+    setAutoplay,
     stop: () => {
       stopped = true;
       window.clearTimeout(retryTimer);
